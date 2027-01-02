@@ -684,6 +684,10 @@ public final class RocksDatabase implements Closeable {
     };
   }
 
+  boolean hasReadSnapshot() {
+    return readSnapshot.get() != null;
+  }
+
   private ManagedReadOptions readOptions() {
     final ManagedReadOptions options = readSnapshot.get();
     return options == null ? DEFAULT_READ_OPTION : options;

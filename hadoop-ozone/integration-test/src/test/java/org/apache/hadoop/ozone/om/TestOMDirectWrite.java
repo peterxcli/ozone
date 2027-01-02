@@ -17,12 +17,16 @@
 
 package org.apache.hadoop.ozone.om;
 
+import static org.apache.hadoop.ozone.om.lock.OzoneManagerLock.LeveledResource.BUCKET_LOCK;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Collections;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.hdds.client.RatisReplicationConfig;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.protocol.proto.HddsProtos.ReplicationFactor;
@@ -71,8 +75,18 @@ class TestOMDirectWrite {
         try (UncheckedAutoCloseable ignored = metadata.getStore().openReadSnapshot()) {
           assertTrue(metadata.getOpenKeyTable(BucketLayout.OBJECT_STORE).isExist(openKey));
           rpc.commitKey(key, session);
-          assertEquals(1, rpc.getBucketInfo(VOLUME, BUCKET).getUsedNamespace());
-          assertEquals(key.getKeyName(), rpc.lookupKey(key).getKeyName());
+          // Each RPC pins its own view and can read the committed state while a writer holds the bucket lock.
+          ExecutorService reader = Executors.newSingleThreadExecutor();
+          metadata.getLock().acquireWriteLock(BUCKET_LOCK, VOLUME, BUCKET);
+          try {
+            assertEquals(1L, reader.submit(() -> rpc.getBucketInfo(VOLUME, BUCKET).getUsedNamespace())
+                .get(10, TimeUnit.SECONDS));
+            assertEquals(key.getKeyName(), reader.submit(() -> rpc.lookupKey(key).getKeyName())
+                .get(10, TimeUnit.SECONDS));
+          } finally {
+            metadata.getLock().releaseWriteLock(BUCKET_LOCK, VOLUME, BUCKET);
+            reader.shutdownNow();
+          }
           assertEquals(0, metadata.getBucketTable().get(bucket).getUsedNamespace());
           assertNull(metadata.getKeyTable(BucketLayout.OBJECT_STORE).get(dbKey));
           assertTrue(metadata.getOpenKeyTable(BucketLayout.OBJECT_STORE).isExist(openKey));

@@ -598,8 +598,12 @@ public class KeyManagerImpl implements KeyManager {
     String keyName = args.getKeyName();
     OmKeyInfo value = null;
 
-    metadataManager.getLock().acquireReadLock(BUCKET_LOCK, volumeName,
-        bucketName);
+    // Only non-FSO keys live entirely in the uncached key table covered by this RPC's snapshot.
+    boolean pinned = !bucketLayout.isFileSystemOptimized() && metadataManager.isDirectWriteEnabled()
+        && metadataManager.getStore().hasReadSnapshot();
+    if (!pinned) {
+      metadataManager.getLock().acquireReadLock(BUCKET_LOCK, volumeName, bucketName);
+    }
     try {
       keyName = OMClientRequest
           .validateAndNormalizeKey(ozoneManager.getEnableFileSystemPaths(), keyName,
@@ -624,8 +628,9 @@ public class KeyManagerImpl implements KeyManager {
               volumeName, bucketName, keyName),
           ex, INTERNAL_ERROR);
     } finally {
-      metadataManager.getLock().releaseReadLock(BUCKET_LOCK, volumeName,
-          bucketName);
+      if (!pinned) {
+        metadataManager.getLock().releaseReadLock(BUCKET_LOCK, volumeName, bucketName);
+      }
     }
 
     if (value == null) {

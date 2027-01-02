@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -234,14 +235,17 @@ public class TestRDBStore {
   @Test
   void testReadSnapshotAcrossColumnFamilies() throws Exception {
     Table<String, String> first = rdbStore.getTable("First", StringCodec.get(), StringCodec.get());
-    Table<String, String> second = rdbStore.getTable("Second", StringCodec.get(), StringCodec.get());
+    Table<String, String> second = rdbStore.getUncachedTable(
+        new DBColumnFamilyDefinition<>("Second", StringCodec.get(), StringCodec.get()));
     first.put("one", "before");
     second.put("prefix-a", "a");
     ExecutorService writer = Executors.newSingleThreadExecutor();
     try (UncheckedAutoCloseable ignored = rdbStore.openReadSnapshot()) {
+      assertTrue(rdbStore.hasReadSnapshot());
       assertEquals("before", first.get("one"));
       assertThrows(IllegalStateException.class, rdbStore::openReadSnapshot);
       Future<String> committed = writer.submit(() -> {
+        assertFalse(rdbStore.hasReadSnapshot());
         try (BatchOperation batch = rdbStore.initBatchOperation()) {
           first.putWithBatch(batch, "one", "after");
           second.putWithBatch(batch, "prefix-b", "b");
@@ -253,6 +257,9 @@ public class TestRDBStore {
       assertEquals("before", first.getIfExist("one"));
       assertEquals(Arrays.asList("before"), first.multiGetSkipCache(Arrays.asList("one")));
       assertFalse(second.isExist("prefix-b"));
+      assertEquals("a", second.getIfExist("prefix-a"));
+      assertNull(second.get("prefix-b"));
+      assertNull(second.getIfExist("prefix-b"));
       try (Table.KeyValueIterator<String, String> rows = second.iterator("prefix-")) {
         assertEquals("prefix-a", rows.next().getKey());
         assertFalse(rows.hasNext());
@@ -261,6 +268,7 @@ public class TestRDBStore {
       writer.shutdownNow();
     }
 
+    assertFalse(rdbStore.hasReadSnapshot());
     assertEquals("after", first.get("one"));
     try (UncheckedAutoCloseable ignored = rdbStore.openReadSnapshot()) {
       assertEquals("b", second.get("prefix-b"));

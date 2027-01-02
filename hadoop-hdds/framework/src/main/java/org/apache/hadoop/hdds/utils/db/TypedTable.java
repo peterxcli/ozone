@@ -68,6 +68,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
   private final Codec<VALUE> valueCodec;
 
   private final boolean supportCodecBuffer;
+  private final boolean useBufferForPointReads;
   private final CodecBuffer.Capacity bufferCapacity
       = new CodecBuffer.Capacity(this, BUFFER_SIZE_DEFAULT);
   private final TableCache<KEY, VALUE> cache;
@@ -82,6 +83,11 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
    */
   TypedTable(RDBTable rawTable, Codec<KEY> keyCodec, Codec<VALUE> valueCodec, CacheType cacheType)
       throws RocksDatabaseException, CodecException {
+    this(rawTable, keyCodec, valueCodec, cacheType, true);
+  }
+
+  TypedTable(RDBTable rawTable, Codec<KEY> keyCodec, Codec<VALUE> valueCodec, CacheType cacheType,
+      boolean bufferPointReads) throws RocksDatabaseException, CodecException {
     this.rawTable = Objects.requireNonNull(rawTable, "rawTable==null");
     this.keyCodec = Objects.requireNonNull(keyCodec, "keyCodec == null");
     this.valueCodec = Objects.requireNonNull(valueCodec, "valueCodec == null");
@@ -91,6 +97,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
 
     this.supportCodecBuffer = keyCodec.supportCodecBuffer()
         && valueCodec.supportCodecBuffer();
+    this.useBufferForPointReads = supportCodecBuffer && bufferPointReads;
 
     final String threadNamePrefix = rawTable.getName() + "_";
     if (cacheType == CacheType.FULL_CACHE) {
@@ -339,7 +346,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
   }
 
   private VALUE getFromTable(KEY key) throws RocksDatabaseException, CodecException {
-    if (supportCodecBuffer) {
+    if (useBufferForPointReads) {
       return getFromTable(key, this::getFromTable);
     } else {
       final byte[] keyBytes = encodeKey(key);
@@ -541,7 +548,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
   }
 
   private VALUE getFromTableIfExist(KEY key) throws RocksDatabaseException, CodecException {
-    if (supportCodecBuffer) {
+    if (useBufferForPointReads) {
       return getFromTable(key, this::getFromTableIfExist);
     } else {
       final byte[] keyBytes = encodeKey(key);

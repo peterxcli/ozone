@@ -299,12 +299,24 @@ public class RDBStore implements DBStore {
   }
 
   @Override
+  public <K, V> TypedTable<K, V> getUncachedTable(DBColumnFamilyDefinition<K, V> definition)
+      throws RocksDatabaseException, CodecException {
+    return new TypedTable<>(getTable(definition.getName()), definition.getKeyCodec(), definition.getValueCodec(),
+        TableCache.CacheType.NO_CACHE, false);
+  }
+
+  @Override
   public List<Table<?, ?>> listTables() {
     final List<Table<?, ?>> returnList = new ArrayList<>();
     for (ColumnFamily family : getColumnFamilies()) {
       returnList.add(new RDBTable(db, family, rdbMetrics));
     }
     return returnList;
+  }
+
+  @Override
+  public boolean hasReadSnapshot() {
+    return db.hasReadSnapshot();
   }
 
   @Override

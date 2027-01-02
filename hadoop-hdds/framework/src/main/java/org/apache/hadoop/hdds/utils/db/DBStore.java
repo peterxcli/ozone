@@ -64,6 +64,10 @@ public interface DBStore extends UncheckedAutoCloseable, BatchOperationHandler {
       String name, Codec<KEY> keyCodec, Codec<VALUE> valueCodec, TableCache.CacheType cacheType)
       throws RocksDatabaseException, CodecException;
 
+  /** Open an uncached table with byte-array point reads. Iterators and batches retain their normal codecs. */
+  <K, V> Table<K, V> getUncachedTable(DBColumnFamilyDefinition<K, V> definition)
+      throws RocksDatabaseException, CodecException;
+
   /**
    * Lists the Known list of Tables in a DB.
    *
@@ -77,6 +81,9 @@ public interface DBStore extends UncheckedAutoCloseable, BatchOperationHandler {
    * This covers the underlying DB only. Table caches and other threads are outside the scope.
    */
   UncheckedAutoCloseable openReadSnapshot() throws RocksDatabaseException;
+
+  /** Whether this thread has pinned a snapshot of this store. */
+  boolean hasReadSnapshot();
 
   /**
    * Flush the DB buffer onto persistent storage.

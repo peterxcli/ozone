@@ -2244,7 +2244,8 @@ public class OmMetadataManagerImpl implements OMMetadataManager,
 
     <V> Table<String, V> getNamespaceTable(DBColumnFamilyDefinition<String, V> definition, CacheType type)
         throws IOException {
-      return get(definition.getTable(store, directWriteEnabled ? CacheType.NO_CACHE : type));
+      // Avoid allocating direct buffers for each small metadata lookup when every read goes to RocksDB.
+      return get(directWriteEnabled ? store.getUncachedTable(definition) : definition.getTable(store, type));
     }
 
     /**
