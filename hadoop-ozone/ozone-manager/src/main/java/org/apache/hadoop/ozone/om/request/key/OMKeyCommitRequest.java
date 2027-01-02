@@ -190,8 +190,7 @@ public class OMKeyCommitRequest extends OMKeyRequest {
               bucketName));
       bucketLockAcquired = getOmLockDetails().isLockAcquired();
 
-      validateBucketAndVolume(omMetadataManager, volumeName, bucketName);
-      omBucketInfo = getBucketInfoForUpdate(omMetadataManager, volumeName, bucketName);
+      omBucketInfo = validatedBucketForUpdate(omMetadataManager, volumeName, bucketName);
 
       // Check for directory exists with same name, if it exists throw error.
       if (LOG.isDebugEnabled()) {

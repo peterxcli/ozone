@@ -79,8 +79,11 @@ import org.apache.hadoop.ozone.om.OmMetadataManagerImpl;
 import org.apache.hadoop.ozone.om.OmSnapshotManager;
 import org.apache.hadoop.ozone.om.OzoneManager;
 import org.apache.hadoop.ozone.om.exceptions.OMException;
+import org.apache.hadoop.ozone.om.execution.flowcontrol.ExecutionContext;
 import org.apache.hadoop.ozone.om.ha.OMServiceManager;
+import org.apache.hadoop.ozone.om.helpers.BucketLayout;
 import org.apache.hadoop.ozone.om.helpers.OMRatisHelper;
+import org.apache.hadoop.ozone.om.helpers.OmBucketInfo;
 import org.apache.hadoop.ozone.om.lock.OMLockDetails;
 import org.apache.hadoop.ozone.om.lock.OzoneManagerLock;
 import org.apache.hadoop.ozone.om.ratis_snapshot.OmRatisSnapshotProvider;
@@ -211,6 +214,53 @@ public class TestOzoneManagerStateMachine {
   }
 
   // --- applyTransaction tests ---
+
+  @Test
+  void testDirectApplyBatchRespectsSnapshotBarrier(@TempDir Path tmpDir) throws Exception {
+    OzoneConfiguration conf = new OzoneConfiguration();
+    conf.set(OMConfigKeys.OZONE_OM_DB_DIRS, tmpDir.toString());
+    conf.setBoolean("ozone.om.db.direct.write.enabled", true);
+    when(om.getConfiguration()).thenReturn(conf);
+    when(om.getConfig()).thenReturn(conf.getObject(OmConfig.class));
+    OMMetadataManager metadata = new OmMetadataManagerImpl(conf, om);
+    CountDownLatch start = new CountDownLatch(1);
+    try {
+      when(om.getMetadataManager()).thenReturn(metadata);
+      metadata.getBucketTable().put(metadata.getBucketKey("vol", "bucket"), OmBucketInfo.newBuilder()
+          .setVolumeName("vol").setBucketName("bucket").setBucketLayout(BucketLayout.OBJECT_STORE).build());
+      OzoneManagerDoubleBuffer buffer = OzoneManagerDoubleBuffer.newBuilder().setOmMetadataManager(metadata)
+          .setMaxUnFlushedTransactionCount(4).build().start();
+      sm = new OzoneManagerStateMachine(om, buffer, handler, executor, null);
+      when(handler.handleWriteRequest(any(), any(), eq(buffer))).thenAnswer(invocation -> {
+        OMRequest request = invocation.getArgument(0);
+        ExecutionContext context = invocation.getArgument(1);
+        if (request.getCmdType() == Type.CreateSnapshot) {
+          assertEquals(2, TransactionInfo.readTransactionInfo(metadata).getTransactionIndex());
+        }
+        DummyOMClientResponse response = new DummyOMClientResponse(OMResponse.newBuilder()
+            .setCmdType(request.getCmdType()).setStatus(Status.OK).setSuccess(true).build());
+        buffer.add(response, context.getTermIndex());
+        return response;
+      });
+
+      // Queue the whole sequence before starting the apply thread so the group boundaries are deterministic.
+      executor.submit(() -> start.await(10, TimeUnit.SECONDS));
+      OMRequest key = sampleWriteRequest();
+      OMRequest snapshot = OMRequest.newBuilder().setCmdType(Type.CreateSnapshot).setClientId("client").build();
+      CompletableFuture<Void> done = CompletableFuture.allOf(sm.applyTransaction(mockTrx(key, 1, 1)),
+          sm.applyTransaction(mockTrx(key, 1, 2)), sm.applyTransaction(mockTrx(snapshot, 1, 3)),
+          sm.applyTransaction(mockTrx(key, 1, 4)));
+      start.countDown();
+      done.get(10, TimeUnit.SECONDS);
+      buffer.awaitFlush();
+      assertEquals(3, buffer.getFlushIterationsForTesting());
+      assertEquals(4, TransactionInfo.readTransactionInfo(metadata).getTransactionIndex());
+    } finally {
+      start.countDown();
+      sm.stop();
+      metadata.stop();
+    }
+  }
 
   @Test
   public void testApplyTransactionHappyPath() throws Exception {

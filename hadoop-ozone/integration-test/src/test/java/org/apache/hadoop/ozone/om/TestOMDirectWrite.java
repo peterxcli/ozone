@@ -67,8 +67,9 @@ class TestOMDirectWrite {
         OzoneManagerProtocol rpc = client.getProxy().getOzoneManagerClient();
         long session = rpc.openKey(key).getId();
         String openKey = metadata.getOpenKey(VOLUME, BUCKET, key.getKeyName(), session);
-        long opened = TransactionInfo.readTransactionInfo(metadata).getTransactionIndex();
+        long opened;
         try (UncheckedAutoCloseable ignored = metadata.getStore().openReadSnapshot()) {
+          opened = TransactionInfo.readTransactionInfo(metadata).getTransactionIndex();
           assertTrue(metadata.getOpenKeyTable(BucketLayout.OBJECT_STORE).isExist(openKey));
           rpc.commitKey(key, session);
           assertEquals(1, rpc.getBucketInfo(VOLUME, BUCKET).getUsedNamespace());
@@ -78,6 +79,7 @@ class TestOMDirectWrite {
           assertTrue(metadata.getOpenKeyTable(BucketLayout.OBJECT_STORE).isExist(openKey));
           assertEquals(opened, TransactionInfo.readTransactionInfo(metadata).getTransactionIndex());
         }
+        leader.awaitDoubleBufferFlush();
         assertFalse(metadata.getOpenKeyTable(BucketLayout.OBJECT_STORE).isExist(openKey));
         committed = TransactionInfo.readTransactionInfo(metadata).getTransactionIndex();
         assertTrue(committed > opened);

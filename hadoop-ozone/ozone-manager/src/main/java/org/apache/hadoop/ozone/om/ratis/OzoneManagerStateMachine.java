@@ -46,13 +46,16 @@ import org.apache.hadoop.ozone.audit.OMSystemAction;
 import org.apache.hadoop.ozone.om.OMConfigKeys;
 import org.apache.hadoop.ozone.om.OMMetrics;
 import org.apache.hadoop.ozone.om.OzoneManager;
+import org.apache.hadoop.ozone.om.OzoneManagerUtils;
 import org.apache.hadoop.ozone.om.exceptions.OMException;
 import org.apache.hadoop.ozone.om.execution.flowcontrol.ExecutionContext;
+import org.apache.hadoop.ozone.om.helpers.BucketLayout;
 import org.apache.hadoop.ozone.om.helpers.OMRatisHelper;
 import org.apache.hadoop.ozone.om.lock.OMLockDetails;
 import org.apache.hadoop.ozone.om.ratis.utils.OzoneManagerRatisUtils;
 import org.apache.hadoop.ozone.om.response.DummyOMClientResponse;
 import org.apache.hadoop.ozone.om.response.OMClientResponse;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyArgs;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.OMRequest;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.OMResponse;
 import org.apache.hadoop.ozone.protocolPB.OzoneManagerRequestHandler;
@@ -88,6 +91,7 @@ import org.slf4j.LoggerFactory;
  */
 public class OzoneManagerStateMachine extends BaseStateMachine {
 
+  private static final int MAX_APPLY_BATCH_SIZE = 64;
   private static final Logger LOG =
       LoggerFactory.getLogger(OzoneManagerStateMachine.class);
   private static final AuditLogger AUDIT = new AuditLogger(AuditLoggerType.OMSYSTEMLOGGER);
@@ -98,6 +102,8 @@ public class OzoneManagerStateMachine extends BaseStateMachine {
   private RequestHandler handler;
   private volatile OzoneManagerDoubleBuffer ozoneManagerDoubleBuffer;
   private final ExecutorService executorService;
+  // Guarded by applyTransactionMonitor. Only the last submitted task can accept more commands.
+  private ApplyBatch tailBatch;
   private final ExecutorService installSnapshotExecutor;
   private final AtomicInteger statePausedCount = new AtomicInteger(0);
   private final Object applyTransactionMonitor = new Object();
@@ -458,6 +464,9 @@ public class OzoneManagerStateMachine extends BaseStateMachine {
 
       final CompletableFuture<OMResponse> runFuture;
       try {
+        if (ozoneManagerDoubleBuffer.isDirectWrite()) {
+          return submitDirect(request, termIndex, span).thenApply(this::processResponse);
+        }
         runFuture = CompletableFuture.supplyAsync(() -> {
           try (Scope ignored = span.makeCurrent()) {
             return runCommand(request, termIndex);
@@ -477,6 +486,122 @@ public class OzoneManagerStateMachine extends BaseStateMachine {
         Thread.currentThread().interrupt();
       }
       return completeExceptionally(e);
+    }
+  }
+
+  private record ApplyTask(OMRequest request, TermIndex index, Span span, CompletableFuture<OMResponse> result) {
+  }
+
+  private static KeyArgs batchKey(OMRequest request) {
+    switch (request.getCmdType()) {
+    case CreateKey:
+      KeyArgs args = request.getCreateKeyRequest().getKeyArgs();
+      return args.getIsMultipartKey() ? null : args;
+    case CommitKey:
+      var commit = request.getCommitKeyRequest();
+      return commit.getHsync() || commit.getRecovery() ? null : commit.getKeyArgs();
+    default:
+      return null;
+    }
+  }
+
+  // Only coalesce requests already queued for the single apply thread. A different bucket or command ends the group.
+  private CompletableFuture<OMResponse> submitDirect(OMRequest request, TermIndex index, Span span) {
+    final KeyArgs key = batchKey(request);
+    final ApplyTask task = new ApplyTask(request, index, span, new CompletableFuture<>());
+    synchronized (applyTransactionMonitor) {
+      if (tailBatch != null && tailBatch.accepts(key)) {
+        tailBatch.tasks.add(task);
+      } else {
+        tailBatch = new ApplyBatch(key, task);
+        try {
+          executorService.execute(tailBatch);
+        } catch (RuntimeException e) {
+          tailBatch = null;
+          throw e;
+        }
+      }
+    }
+    return task.result;
+  }
+
+  private final class ApplyBatch implements Runnable {
+    private final KeyArgs key;
+    private final List<ApplyTask> tasks = new ArrayList<>();
+
+    ApplyBatch(KeyArgs key, ApplyTask first) {
+      this.key = key;
+      tasks.add(first);
+    }
+
+    boolean accepts(KeyArgs next) {
+      return key != null && next != null && tasks.size() < MAX_APPLY_BATCH_SIZE
+          && key.getVolumeName().equals(next.getVolumeName()) && key.getBucketName().equals(next.getBucketName());
+    }
+
+    private boolean canGroup() {
+      if (key == null) {
+        return false;
+      }
+      try {
+        return OzoneManagerUtils.getBucketLayout(ozoneManager.getMetadataManager(),
+            key.getVolumeName(), key.getBucketName()) == BucketLayout.OBJECT_STORE;
+      } catch (IOException e) {
+        // Let the normal command handler report a missing bucket.
+        return false;
+      }
+    }
+
+    private OMResponse apply(ApplyTask task) {
+      try (Scope ignored = task.span.makeCurrent()) {
+        return runCommand(task.request, task.index);
+      }
+    }
+
+    private void seal() {
+      synchronized (applyTransactionMonitor) {
+        if (tailBatch == this) {
+          tailBatch = null;
+        }
+      }
+    }
+
+    private int drain(List<OMResponse> replies) {
+      while (true) {
+        ApplyTask task;
+        synchronized (applyTransactionMonitor) {
+          if (replies.size() == tasks.size()) {
+            seal();
+            return tasks.size();
+          }
+          task = tasks.get(replies.size());
+        }
+        replies.add(apply(task));
+      }
+    }
+
+    @Override
+    public void run() {
+      try {
+        if (canGroup()) {
+          List<OMResponse> replies = new ArrayList<>();
+          ozoneManagerDoubleBuffer.applyBatch(() -> drain(replies), () -> {
+            for (int i = 0; i < tasks.size(); i++) {
+              tasks.get(i).result.complete(replies.get(i));
+            }
+          });
+        } else {
+          seal();
+          ozoneManagerDoubleBuffer.awaitFlushAsync().join();
+          tasks.forEach(t -> t.result.complete(apply(t)));
+        }
+      } catch (Throwable t) {
+        seal();
+        tasks.forEach(task -> task.result.completeExceptionally(t));
+        throw t;
+      } finally {
+        tasks.forEach(task -> exitApplyTransaction(task.span, null));
+      }
     }
   }
 
@@ -796,8 +921,13 @@ public class OzoneManagerStateMachine extends BaseStateMachine {
 
   public void stop() {
     resumeApplyTransaction();
-    ozoneManagerDoubleBuffer.stop();
+    if (!ozoneManagerDoubleBuffer.isDirectWrite()) {
+      ozoneManagerDoubleBuffer.stop();
+    }
     HadoopExecutors.shutdown(executorService, LOG, 5, TimeUnit.SECONDS);
+    if (ozoneManagerDoubleBuffer.isDirectWrite()) {
+      ozoneManagerDoubleBuffer.stop();
+    }
     HadoopExecutors.shutdown(installSnapshotExecutor, LOG, 5, TimeUnit.SECONDS);
     if (this.nettyMetrics != null) {
       this.nettyMetrics.unregister();
