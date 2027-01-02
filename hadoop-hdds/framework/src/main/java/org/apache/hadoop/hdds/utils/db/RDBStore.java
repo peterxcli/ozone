@@ -277,23 +277,9 @@ public class RDBStore implements DBStore {
   }
 
   @Override
-  public BatchOperation initIndexedBatchOperation() throws RocksDatabaseException {
-    return db.newIndexedBatch();
-  }
-
-  @Override
-  public void publishBatch(BatchOperation batch) throws RocksDatabaseException {
-    db.publishBatch((RocksDatabase.IndexedBatch) batch);
-  }
-
-  @Override
   public void commitBatchOperation(BatchOperation operation)
       throws RocksDatabaseException {
-    if (operation instanceof RocksDatabase.IndexedBatch) {
-      db.commitIndexedBatch((RocksDatabase.IndexedBatch) operation);
-    } else {
-      ((RDBBatchOperation) operation).commit(db);
-    }
+    ((RDBBatchOperation) operation).commit(db);
   }
 
   @Override
@@ -319,11 +305,6 @@ public class RDBStore implements DBStore {
       returnList.add(new RDBTable(db, family, rdbMetrics));
     }
     return returnList;
-  }
-
-  @Override
-  public boolean hasReadSnapshot() {
-    return db.hasReadSnapshot();
   }
 
   @Override

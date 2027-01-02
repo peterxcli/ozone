@@ -33,12 +33,10 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
-import java.util.function.IntSupplier;
 import java.util.stream.Collectors;
 import org.apache.hadoop.hdds.utils.TransactionInfo;
 import org.apache.hadoop.hdds.utils.db.BatchOperation;
@@ -51,7 +49,6 @@ import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.OMResponse;
 import org.apache.hadoop.util.Daemon;
 import org.apache.hadoop.util.Time;
-import org.apache.hadoop.util.concurrent.HadoopExecutors;
 import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.util.ExitUtils;
 import org.apache.ratis.util.Preconditions;
@@ -90,10 +87,6 @@ public final class OzoneManagerDoubleBuffer {
 
   private final OMMetadataManager omMetadataManager;
   private final boolean directWrite;
-  private final ExecutorService writer;
-  // Direct mode uses one ordered writer and allows apply to prepare one more group in parallel.
-  private BatchOperation directBatch;
-  private CompletableFuture<Integer> pending = CompletableFuture.completedFuture(0);
 
   private final Consumer<TermIndex> updateLastAppliedIndex;
 
@@ -210,11 +203,6 @@ public final class OzoneManagerDoubleBuffer {
 
     this.omMetadataManager = b.omMetadataManager;
     this.directWrite = omMetadataManager.isDirectWriteEnabled();
-    this.writer = directWrite ? HadoopExecutors.newSingleThreadExecutor(task -> {
-      Daemon thread = new Daemon(task);
-      thread.setName(b.threadPrefix + "OMDoubleBufferFlushThread");
-      return thread;
-    }) : null;
     this.s3SecretManager = b.s3SecretManager;
     this.updateLastAppliedIndex = b.updateLastAppliedIndex;
     this.flushNotifier = b.flushNotifier;
@@ -372,27 +360,28 @@ public final class OzoneManagerDoubleBuffer {
     final int flushedTransactionsSize = flushedTransactions.size();
     final TermIndex lastTransaction = flushedTransactions.get(flushedTransactionsSize - 1);
 
-    try (BatchOperation batch = omMetadataManager.getStore().initBatchOperation()) {
-      addToBatch(buffer, batch);
-      buffer.forEach(entry -> addCleanupEntry(entry, cleanupEpochs));
-      addTransactionInfo(batch, lastTransaction);
-      commitBatch(batch, lastTransaction, flushedTransactionsSize, cleanupEpochs);
-    }
-  }
+    try (BatchOperation batchOperation = omMetadataManager.getStore()
+        .initBatchOperation()) {
 
-  private void addTransactionInfo(BatchOperation batch, TermIndex lastTransaction) throws IOException {
-    omMetadataManager.getTransactionInfoTable().putWithBatch(
-        batch, TRANSACTION_INFO_KEY, TransactionInfo.valueOf(lastTransaction));
-  }
+      addToBatch(buffer, batchOperation);
 
-  private void commitBatch(BatchOperation batch, TermIndex lastTransaction, int flushedTransactionsSize,
-      Map<String, List<Long>> cleanupEpochs) throws IOException {
-    long startTime = Time.monotonicNow();
-    // Order the persistent index and its mutations against persistIfNewer, independently of publication to readers.
-    synchronized (transactionInfoLock) {
-      omMetadataManager.getStore().commitBatchOperation(batch);
+      buffer.iterator().forEachRemaining(
+          entry -> addCleanupEntry(entry, cleanupEpochs));
+
+
+      omMetadataManager.getTransactionInfoTable().putWithBatch(
+          batchOperation, TRANSACTION_INFO_KEY, TransactionInfo.valueOf(lastTransaction));
+
+      long startTime = Time.monotonicNow();
+      // The commit is the point where this batch's transactions and the index describing them
+      // both become visible, so it is what persistIfNewer has to be ordered against. Only the
+      // flush daemon commits and snapshots are rare, so the lock is all but uncontended.
+      synchronized (transactionInfoLock) {
+        omMetadataManager.getStore().commitBatchOperation(batchOperation);
+      }
+
+      metrics.updateFlushTime(Time.monotonicNow() - startTime);
     }
-    metrics.updateFlushTime(Time.monotonicNow() - startTime);
 
     final long accumulativeCount = flushedTransactionCount.addAndGet(flushedTransactionsSize);
     final long flushedIterations = flushIterations.incrementAndGet();
@@ -514,11 +503,6 @@ public final class OzoneManagerDoubleBuffer {
 
   @VisibleForTesting
   public void stopDaemon() {
-    if (directWrite) {
-      awaitFlushAsync().join();
-      writer.shutdown();
-      return;
-    }
     if (isRunning.compareAndSet(true, false)) {
       LOG.info("Stopping OMDoubleBuffer flush thread");
       daemon.interrupt();
@@ -546,67 +530,13 @@ public final class OzoneManagerDoubleBuffer {
     ExitUtils.terminate(status, message.toString(), t, LOG);
   }
 
-  boolean isDirectWrite() {
-    return directWrite;
-  }
-
-  /**
-   * Apply a group of Ratis-committed commands on the ordered apply thread. Readers must see the entire
-   * group before its futures complete. The persistent TransactionInfo and last applied index advance only
-   * when the DB writer has committed the group. The monitor orders awaitFlushAsync with this handoff.
-   */
-  synchronized void applyBatch(IntSupplier apply, Runnable publishReplies) {
-    try {
-      final BatchOperation batch = omMetadataManager.getStore().initIndexedBatchOperation();
-      directBatch = batch;
-      final int count = apply.getAsInt();
-      Preconditions.assertTrue(currentBuffer.size() == count, "Expected one response per command");
-      final Map<String, List<Long>> cleanupEpochs = new HashMap<>();
-      TermIndex last = null;
-      for (Entry entry : currentBuffer) {
-        addCleanupEntry(entry, cleanupEpochs);
-        last = entry.getTermIndex();
-      }
-      final TermIndex end = last;
-      addTransactionInfo(batch, end);
-      omMetadataManager.getStore().publishBatch(batch);
-      publishReplies.run();
-
-      // The new read index already covers the preceding group. Finish its write before accepting another group.
-      pending.join();
-      pending = CompletableFuture.supplyAsync(() -> {
-        try (batch) {
-          commitBatch(batch, end, count, cleanupEpochs);
-          return count;
-        } catch (Throwable t) {
-          terminate(t, 1);
-          throw new IllegalStateException(t);
-        }
-      }, writer);
-      directBatch = null;
-    } catch (Throwable t) {
-      if (directBatch != null) {
-        directBatch.close();
-        directBatch = null;
-      }
-      terminate(t, 1);
-    } finally {
-      currentBuffer.clear();
-    }
-  }
-
   /**
    * Add OmResponseBufferEntry to buffer.
    */
   public synchronized void add(OMClientResponse response, TermIndex termIndex) {
     final Entry entry = new Entry(termIndex, response);
-    if (directBatch != null) {
-      addToBatch(Collections.singletonList(entry), directBatch);
-      currentBuffer.add(entry);
-      return;
-    }
     if (directWrite) {
-      // Commands outside a group are barriers. Commit their changes before the next apply.
+      // The next apply must see this command, including its TransactionInfo, through RocksDB.
       try {
         flushBatch(Collections.singletonList(entry));
       } catch (IOException e) {
@@ -687,8 +617,8 @@ public final class OzoneManagerDoubleBuffer {
   }
 
   synchronized CompletableFuture<Integer> awaitFlushAsync() {
-    // Group publication and submission to the writer are ordered under this monitor.
-    return directWrite ? pending : flushNotifier.await();
+    // The monitor also guards add(), so any preceding direct commit has already returned.
+    return directWrite ? CompletableFuture.completedFuture(0) : flushNotifier.await();
   }
 
   public void awaitFlush() throws InterruptedException {

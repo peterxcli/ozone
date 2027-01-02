@@ -149,7 +149,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
 
   @Override
   public void putWithBatch(BatchOperation batch, KEY key, VALUE value) throws RocksDatabaseException, CodecException {
-    if (supportCodecBuffer && !(batch instanceof RocksDatabase.IndexedBatch)) {
+    if (supportCodecBuffer) {
       CodecBuffer keyBuffer = null;
       CodecBuffer valueBuffer = null;
       try {
@@ -181,7 +181,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
       return true;
     } else if (cacheResult.getCacheStatus() == NOT_EXIST) {
       return false;
-    } else if (keyCodec.supportCodecBuffer() && !rawTable.hasIndexedBatch()) {
+    } else if (keyCodec.supportCodecBuffer()) {
       // keyCodec.supportCodecBuffer() is enough since value is not needed.
       try (CodecBuffer inKey = keyCodec.toDirectCodecBuffer(key)) {
         // Use zero capacity buffer since value is not needed.
@@ -236,7 +236,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
       return fromCachedValue.apply(cacheResult.getValue().getCacheValue());
     } else if (cacheResult.getCacheStatus() == NOT_EXIST) {
       return null;
-    } else if (supportCodecBuffer && !rawTable.hasIndexedBatch()) {
+    } else if (supportCodecBuffer) {
       return getFromTable(key, this::getFromTable, fromPersistedValue);
     } else {
       final byte[] valueBytes = rawTable.get(encodeKey(key));
@@ -339,7 +339,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
   }
 
   private VALUE getFromTable(KEY key) throws RocksDatabaseException, CodecException {
-    if (supportCodecBuffer && !rawTable.hasIndexedBatch()) {
+    if (supportCodecBuffer) {
       return getFromTable(key, this::getFromTable);
     } else {
       final byte[] keyBytes = encodeKey(key);
@@ -350,7 +350,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
 
   List<VALUE> multiGetFromTable(List<KEY> keys)
       throws RocksDatabaseException, CodecException {
-    if (supportCodecBuffer && !rawTable.hasIndexedBatch()) {
+    if (supportCodecBuffer) {
       return multiGetFromTableWithCodecBuffer(keys);
     }
     return multiGetFromTableWithByteArray(keys);
@@ -541,7 +541,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
   }
 
   private VALUE getFromTableIfExist(KEY key) throws RocksDatabaseException, CodecException {
-    if (supportCodecBuffer && !rawTable.hasIndexedBatch()) {
+    if (supportCodecBuffer) {
       return getFromTable(key, this::getFromTableIfExist);
     } else {
       final byte[] keyBytes = encodeKey(key);
@@ -563,7 +563,7 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
 
   @Override
   public void deleteWithBatch(BatchOperation batch, KEY key) throws CodecException {
-    if (supportCodecBuffer && !(batch instanceof RocksDatabase.IndexedBatch)) {
+    if (supportCodecBuffer) {
       CodecBuffer keyBuffer = null;
       try {
         keyBuffer = keyCodec.toDirectCodecBuffer(key);
@@ -625,9 +625,6 @@ public class TypedTable<KEY, VALUE> implements Table<KEY, VALUE> {
   public void addCacheEntry(CacheKey<KEY> cacheKey,
       CacheValue<VALUE> cacheValue) {
     // This will override the entry if there is already entry for this key.
-    if (cache.getCacheType() == CacheType.NO_CACHE) {
-      return;
-    }
     TableCacheUpdateTracker.recordCacheUpdate(getName());
     cache.put(cacheKey, cacheValue);
   }

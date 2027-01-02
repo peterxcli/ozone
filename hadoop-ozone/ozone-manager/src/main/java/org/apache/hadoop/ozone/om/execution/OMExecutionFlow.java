@@ -26,7 +26,6 @@ import java.io.IOException;
 import java.util.EnumSet;
 import java.util.Set;
 import org.apache.hadoop.hdds.tracing.TracingUtil;
-import org.apache.hadoop.ozone.om.OMMetadataManager;
 import org.apache.hadoop.ozone.om.OMPerformanceMetrics;
 import org.apache.hadoop.ozone.om.OzoneManager;
 import org.apache.hadoop.ozone.om.exceptions.OMException;
@@ -37,7 +36,6 @@ import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.OMReque
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.OMResponse;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.Type;
 import org.apache.hadoop.ozone.security.STSSecurityUtil;
-import org.apache.ratis.util.UncheckedAutoCloseable;
 
 /**
  * entry for execution flow for write request.
@@ -80,10 +78,7 @@ public class OMExecutionFlow {
     OMClientRequest omClientRequest = null;
     final OMRequest requestToSubmit;
     if (isWrite) {
-      OMMetadataManager metadata = ozoneManager.getMetadataManager();
-      // Pre-execution can depend on a previously acknowledged key that is still being written to the WAL.
-      try (UncheckedAutoCloseable ignored = metadata != null && metadata.isDirectWriteEnabled()
-          ? metadata.getStore().openReadSnapshot() : null) {
+      try {
         omClientRequest = createClientRequest(request);
         final OMClientRequest finalOmClientRequest = omClientRequest;
         OMRequest preExecuted = captureLatencyNs(perfMetrics.getPreExecuteLatencyNs(),

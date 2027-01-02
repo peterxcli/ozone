@@ -73,21 +73,10 @@ public interface DBStore extends UncheckedAutoCloseable, BatchOperationHandler {
   List<Table<?, ?>> listTables();
 
   /**
-   * Pin the current DB snapshot and any published indexed writes for reads on the calling thread.
-   * Table caches and other threads are outside the scope.
+   * Pin the same RocksDB version for reads on the calling thread until the returned scope is closed.
+   * This covers the underlying DB only. Table caches and other threads are outside the scope.
    */
   UncheckedAutoCloseable openReadSnapshot() throws RocksDatabaseException;
-
-  boolean hasReadSnapshot();
-
-  /**
-   * Start a single-writer batch of puts and deletes. The caller reads its own writes until publication.
-   * The writer can overlap one previous commit and must publish, commit and close batches in order.
-   */
-  BatchOperation initIndexedBatchOperation() throws RocksDatabaseException;
-
-  /** Freeze the index for new read snapshots and transfer the batch to the ordered DB writer. */
-  void publishBatch(BatchOperation batch) throws RocksDatabaseException;
 
   /**
    * Flush the DB buffer onto persistent storage.

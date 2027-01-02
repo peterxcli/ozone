@@ -2662,13 +2662,6 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
         multiTenantManager.stop();
       }
       stopTrashEmptier();
-      // These metrics can open table iterators and must stop before the DB closes.
-      if (volumeUtilizationMetrics != null) {
-        volumeUtilizationMetrics.unRegister();
-      }
-      if (bucketUtilizationMetrics != null) {
-        bucketUtilizationMetrics.unRegister();
-      }
       metadataManager.stop();
       omSnapshotManager.close();
       metrics.unRegister();
@@ -2688,6 +2681,14 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
       }
 
       omRatisServer = null;
+
+      if (volumeUtilizationMetrics != null) {
+        volumeUtilizationMetrics.unRegister();
+      }
+
+      if (bucketUtilizationMetrics != null) {
+        bucketUtilizationMetrics.unRegister();
+      }
 
       if (omUpgradeFinalizeService != null) {
         omUpgradeFinalizeService.shutdown();

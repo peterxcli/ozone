@@ -224,7 +224,10 @@ public class OMKeyCreateRequest extends OMKeyRequest {
           ozoneLockStrategy.acquireWriteLock(omMetadataManager, volumeName,
               bucketName, keyName));
       acquireLock = getOmLockDetails().isLockAcquired();
-      OmBucketInfo bucketInfo = validatedBucketForUpdate(omMetadataManager, volumeName, bucketName);
+      validateBucketAndVolume(omMetadataManager, volumeName, bucketName);
+      //TODO: We can optimize this get here, if getKmsProvider is null, then
+      // bucket encryptionInfo will be not set. If this assumption holds
+      // true, we can avoid get from bucket table.
 
       // Check if Key already exists
       String dbKeyName = omMetadataManager.getOzoneKey(volumeName, bucketName,
@@ -233,6 +236,9 @@ public class OMKeyCreateRequest extends OMKeyRequest {
           .getIfExist(dbKeyName);
       validateAtomicRewrite(dbKeyInfo, keyArgs);
       keyArgs = validateAndRewriteETagConditionsAsExpectedGeneration(keyArgs, dbKeyInfo);
+
+      OmBucketInfo bucketInfo =
+          getBucketInfoForUpdate(omMetadataManager, volumeName, bucketName);
 
       // If FILE_EXISTS we just override like how we used to do for Key Create.
       if (LOG.isDebugEnabled()) {

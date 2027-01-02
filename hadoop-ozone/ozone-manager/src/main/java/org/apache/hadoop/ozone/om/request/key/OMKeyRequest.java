@@ -85,7 +85,6 @@ import org.apache.hadoop.ozone.om.OMMetadataManager;
 import org.apache.hadoop.ozone.om.OmConfig;
 import org.apache.hadoop.ozone.om.OzoneConfigUtil;
 import org.apache.hadoop.ozone.om.OzoneManager;
-import org.apache.hadoop.ozone.om.OzoneManagerUtils;
 import org.apache.hadoop.ozone.om.PrefixManager;
 import org.apache.hadoop.ozone.om.ResolvedBucket;
 import org.apache.hadoop.ozone.om.exceptions.OMException;
@@ -303,18 +302,6 @@ public abstract class OMKeyRequest extends OMClientRequest {
   protected UserGroupInformation getRemoteUser() throws IOException {
     UserGroupInformation ugi = Server.getRemoteUser();
     return (ugi != null) ? ugi : UserGroupInformation.getCurrentUser();
-  }
-
-  /** In direct mode the decoded bucket is already a private copy. Reuse it for the layout check and update. */
-  protected OmBucketInfo validatedBucketForUpdate(OMMetadataManager metadata, String volume, String bucket)
-      throws IOException {
-    if (!metadata.isDirectWriteEnabled()) {
-      validateBucketAndVolume(metadata, volume, bucket);
-      return getBucketInfoForUpdate(metadata, volume, bucket);
-    }
-    OmBucketInfo info = OzoneManagerUtils.getBucketInfo(metadata, volume, bucket);
-    OMClientRequestUtils.checkClientRequestPrecondition(info.getBucketLayout(), getBucketLayout());
-    return info;
   }
 
   /**

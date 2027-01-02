@@ -41,7 +41,7 @@ public class OmConfig extends ReconfigurableConfig {
 
   @Config(key = "ozone.om.db.direct.write.enabled",
       defaultValue = "false",
-      description = "Experimental. Use indexed RocksDB batches for OBS creates and commits and pin RPC reads. " +
+      description = "Experimental. Apply each Ratis command in one RocksDB batch and use a read snapshot per RPC. " +
           "Bypass the volume, bucket, key and open-key table caches. Requires a restart.",
       tags = {ConfigTag.OM, ConfigTag.OZONE})
   private boolean directWriteEnabled;

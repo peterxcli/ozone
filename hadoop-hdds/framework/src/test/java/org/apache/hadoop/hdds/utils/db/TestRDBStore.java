@@ -268,61 +268,6 @@ public class TestRDBStore {
   }
 
   @Test
-  void testIndexedBatchPublication() throws Exception {
-    Table<String, String> first = rdbStore.getTable("First", StringCodec.get(), StringCodec.get());
-    Table<String, String> second = rdbStore.getTable("Second", StringCodec.get(), StringCodec.get());
-    first.put("count", "zero");
-    second.put("prefix-a", "a");
-    ExecutorService writer = Executors.newSingleThreadExecutor();
-    try (BatchOperation group = rdbStore.initIndexedBatchOperation()) {
-      first.putWithBatch(group, "count", "one");
-      second.putWithBatch(group, "prefix-b", "b");
-      assertEquals("one", first.getReadCopy("count"));
-      assertTrue(second.isExist("prefix-b"));
-      assertEquals("zero", writer.submit(() -> first.get("count")).get(10, TimeUnit.SECONDS));
-      rdbStore.publishBatch(group);
-      assertThrows(IllegalStateException.class, () -> first.putWithBatch(group, "count", "invalid"));
-      try (UncheckedAutoCloseable snapshot = rdbStore.openReadSnapshot()) {
-        assertEquals("one", first.getIfExist("count"));
-        assertEquals(Arrays.asList("a", "b"), second.multiGetSkipCache(Arrays.asList("prefix-a", "prefix-b")));
-        Future<String> persisted = writer.submit(() -> {
-          try (BatchOperation next = rdbStore.initIndexedBatchOperation()) {
-            assertEquals("one", first.get("count"));
-            first.putWithBatch(next, "count", "two");
-            second.putWithBatch(next, "prefix-c", "c");
-            second.deleteWithBatch(next, "prefix-b");
-            assertFalse(second.isExist("prefix-b"));
-            rdbStore.publishBatch(next);
-            try (UncheckedAutoCloseable ignored = rdbStore.openReadSnapshot()) {
-              assertEquals("two", first.get("count"));
-              assertFalse(second.isExist("prefix-b"));
-              assertEquals("c", second.get("prefix-c"));
-            }
-            rdbStore.commitBatchOperation(group);
-            group.close();
-            rdbStore.commitBatchOperation(next);
-          }
-          return first.get("count");
-        });
-        assertEquals("two", persisted.get(10, TimeUnit.SECONDS));
-        assertEquals("one", first.get("count"));
-        assertEquals("b", second.getIfExist("prefix-b"));
-        assertFalse(second.isExist("prefix-c"));
-        try (Table.KeyValueIterator<String, String> rows = second.iterator("prefix-")) {
-          assertEquals("prefix-a", rows.next().getKey());
-          assertEquals("prefix-b", rows.next().getKey());
-          assertFalse(rows.hasNext());
-        }
-      }
-      assertEquals("two", first.get("count"));
-      assertFalse(second.isExist("prefix-b"));
-      assertEquals("c", second.get("prefix-c"));
-    } finally {
-      writer.shutdownNow();
-    }
-  }
-
-  @Test
   public void getTable() throws Exception {
     for (String tableName : families) {
       Table<byte[], byte[]> table = rdbStore.getTable(tableName);

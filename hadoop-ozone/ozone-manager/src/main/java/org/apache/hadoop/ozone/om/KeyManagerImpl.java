@@ -598,11 +598,8 @@ public class KeyManagerImpl implements KeyManager {
     String keyName = args.getKeyName();
     OmKeyInfo value = null;
 
-    boolean pinned = !bucketLayout.isFileSystemOptimized() && metadataManager.isDirectWriteEnabled()
-        && metadataManager.getStore().hasReadSnapshot();
-    if (!pinned) {
-      metadataManager.getLock().acquireReadLock(BUCKET_LOCK, volumeName, bucketName);
-    }
+    metadataManager.getLock().acquireReadLock(BUCKET_LOCK, volumeName,
+        bucketName);
     try {
       keyName = OMClientRequest
           .validateAndNormalizeKey(ozoneManager.getEnableFileSystemPaths(), keyName,
@@ -627,9 +624,8 @@ public class KeyManagerImpl implements KeyManager {
               volumeName, bucketName, keyName),
           ex, INTERNAL_ERROR);
     } finally {
-      if (!pinned) {
-        metadataManager.getLock().releaseReadLock(BUCKET_LOCK, volumeName, bucketName);
-      }
+      metadataManager.getLock().releaseReadLock(BUCKET_LOCK, volumeName,
+          bucketName);
     }
 
     if (value == null) {

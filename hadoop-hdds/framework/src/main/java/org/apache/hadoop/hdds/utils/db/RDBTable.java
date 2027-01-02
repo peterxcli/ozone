@@ -86,10 +86,8 @@ class RDBTable implements Table<byte[], byte[]> {
   public void putWithBatch(BatchOperation batch, byte[] key, byte[] value) {
     if (batch instanceof RDBBatchOperation) {
       ((RDBBatchOperation) batch).put(family, key, value);
-    } else if (batch instanceof RocksDatabase.IndexedBatch) {
-      ((RocksDatabase.IndexedBatch) batch).put(family, key, value);
     } else {
-      throw new IllegalArgumentException("Unexpected batch class: " + batch.getClass().getSimpleName());
+      throw new IllegalArgumentException("batch should be RDBBatchOperation");
     }
   }
 
@@ -238,10 +236,8 @@ class RDBTable implements Table<byte[], byte[]> {
   public void deleteWithBatch(BatchOperation batch, byte[] key) {
     if (batch instanceof RDBBatchOperation) {
       ((RDBBatchOperation) batch).delete(family, key);
-    } else if (batch instanceof RocksDatabase.IndexedBatch) {
-      ((RocksDatabase.IndexedBatch) batch).delete(family, key);
     } else {
-      throw new IllegalArgumentException("Unexpected batch class: " + batch.getClass().getSimpleName());
+      throw new IllegalArgumentException("batch should be RDBBatchOperation");
     }
 
   }
@@ -276,14 +272,10 @@ class RDBTable implements Table<byte[], byte[]> {
     return null;
   }
 
-  static byte[] toArray(ByteBuffer buffer) {
+  private static byte[] toArray(ByteBuffer buffer) {
     final byte[] array = new byte[buffer.remaining()];
     buffer.get(array);
     return array;
-  }
-
-  boolean hasIndexedBatch() {
-    return db.hasIndexedBatch();
   }
 
   boolean isClosed() {
