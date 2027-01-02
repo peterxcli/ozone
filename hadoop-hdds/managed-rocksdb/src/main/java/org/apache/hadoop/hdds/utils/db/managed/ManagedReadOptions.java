@@ -19,19 +19,39 @@ package org.apache.hadoop.hdds.utils.db.managed;
 
 import static org.apache.hadoop.hdds.utils.db.managed.ManagedRocksObjectUtils.track;
 
+import org.apache.hadoop.hdds.utils.db.RocksDatabaseException;
 import org.apache.ratis.util.UncheckedAutoCloseable;
 import org.rocksdb.ReadOptions;
+import org.rocksdb.Snapshot;
 
 /**
  * Managed {@link ReadOptions}.
  */
 public class ManagedReadOptions extends ReadOptions {
   private final UncheckedAutoCloseable leakTracker = track(this);
+  private UncheckedAutoCloseable releaseSnapshot;
+
+  /** Own a read snapshot for the lifetime of these options. The caller must keep the DB open. */
+  public void pinSnapshot(ManagedRocksDB db) throws RocksDatabaseException {
+    if (releaseSnapshot != null) {
+      throw new IllegalStateException("A read snapshot is already pinned");
+    }
+    final Snapshot snapshot = db.get().getSnapshot();
+    if (snapshot == null) {
+      throw new RocksDatabaseException("RocksDB does not support snapshots for this database");
+    }
+    releaseSnapshot = () -> db.get().releaseSnapshot(snapshot);
+    setSnapshot(snapshot);
+  }
 
   @Override
   public void close() {
     try {
       super.close();
+      if (releaseSnapshot != null) {
+        releaseSnapshot.close();
+        releaseSnapshot = null;
+      }
     } finally {
       leakTracker.close();
     }

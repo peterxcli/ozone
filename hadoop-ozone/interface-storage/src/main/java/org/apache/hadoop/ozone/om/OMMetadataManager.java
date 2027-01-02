@@ -21,7 +21,6 @@ import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,6 +60,7 @@ import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.Expired
 import org.apache.hadoop.ozone.security.OzoneTokenIdentifier;
 import org.apache.hadoop.ozone.snapshot.ListSnapshotResponse;
 import org.apache.hadoop.ozone.storage.proto.OzoneManagerStorageProtos.PersistedUserVolumeInfo;
+import org.apache.hadoop.ozone.util.ClosableIterator;
 import org.apache.ozone.compaction.log.CompactionLogEntry;
 
 /**
@@ -87,6 +87,11 @@ public interface OMMetadataManager extends DBStoreHAManager, AutoCloseable {
    */
   @VisibleForTesting
   DBStore getStore();
+
+  /** Whether the active OM applies each Ratis entry directly to the DB. */
+  default boolean isDirectWriteEnabled() {
+    return false;
+  }
 
   /**
    * Retrieves the parent directory of all the snapshots in the system.
@@ -594,10 +599,10 @@ public interface OMMetadataManager extends DBStoreHAManager, AutoCloseable {
    */
   Set<String> listTableNames();
 
-  Iterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>>
+  ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>>
       getVolumeIterator();
 
-  Iterator<Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>>>
+  ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>>>
       getBucketIterator();
 
   TableIterator<String, Table.KeyValue<String, OmKeyInfo>> getKeyIterator() throws IOException;

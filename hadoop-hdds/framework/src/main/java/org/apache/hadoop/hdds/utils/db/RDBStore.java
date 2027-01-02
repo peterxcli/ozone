@@ -308,6 +308,11 @@ public class RDBStore implements DBStore {
   }
 
   @Override
+  public UncheckedAutoCloseable openReadSnapshot() throws RocksDatabaseException {
+    return db.openReadSnapshot();
+  }
+
+  @Override
   public void flushDB() throws RocksDatabaseException {
     db.flush();
   }

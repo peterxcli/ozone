@@ -56,6 +56,7 @@ import org.apache.hadoop.ozone.om.helpers.OzoneFileStatus;
 import org.apache.hadoop.ozone.om.ratis.utils.OzoneManagerRatisUtils;
 import org.apache.hadoop.ozone.om.request.OMClientRequest;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos;
+import org.apache.hadoop.ozone.util.ClosableIterator;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.hadoop.util.Progressable;
 import org.apache.ratis.protocol.ClientId;
@@ -290,33 +291,33 @@ public class TrashOzoneFileSystem extends FileSystem {
   public Collection<FileStatus> getTrashRoots(boolean allUsers) {
     Preconditions.checkArgument(allUsers);
     ozoneManager.getMetrics().incNumTrashGetTrashRoots();
-    Iterator<Map.Entry<CacheKey<String>,
-        CacheValue<OmBucketInfo>>> bucketIterator =
-        ozoneManager.getMetadataManager().getBucketIterator();
     List<FileStatus> ret = new ArrayList<>();
-    while (bucketIterator.hasNext()) {
-      Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>> entry =
-          bucketIterator.next();
-      OmBucketInfo omBucketInfo = entry.getValue().getCacheValue();
-      if (omBucketInfo == null) {
-        continue;
-      }
-      Path volumePath = new Path(OZONE_URI_DELIMITER,
-          omBucketInfo.getVolumeName());
-      Path bucketPath = new Path(volumePath, omBucketInfo.getBucketName());
-      Path trashRoot = new Path(bucketPath, FileSystem.TRASH_PREFIX);
-      try {
-        if (exists(trashRoot)) {
-          FileStatus[] list = this.listStatus(trashRoot);
-          for (FileStatus candidate : list) {
-            if (exists(candidate.getPath()) && candidate.isDirectory()) {
-              ret.add(candidate);
+    try (ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>>> bucketIterator =
+             ozoneManager.getMetadataManager().getBucketIterator()) {
+      while (bucketIterator.hasNext()) {
+        Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>> entry =
+            bucketIterator.next();
+        OmBucketInfo omBucketInfo = entry.getValue().getCacheValue();
+        if (omBucketInfo == null) {
+          continue;
+        }
+        Path volumePath = new Path(OZONE_URI_DELIMITER,
+            omBucketInfo.getVolumeName());
+        Path bucketPath = new Path(volumePath, omBucketInfo.getBucketName());
+        Path trashRoot = new Path(bucketPath, FileSystem.TRASH_PREFIX);
+        try {
+          if (exists(trashRoot)) {
+            FileStatus[] list = this.listStatus(trashRoot);
+            for (FileStatus candidate : list) {
+              if (exists(candidate.getPath()) && candidate.isDirectory()) {
+                ret.add(candidate);
+              }
             }
           }
+        } catch (Exception e) {
+          LOG.error("Couldn't perform fs operation " +
+              "fs.listStatus()/fs.exists()", e);
         }
-      } catch (Exception e) {
-        LOG.error("Couldn't perform fs operation " +
-            "fs.listStatus()/fs.exists()", e);
       }
     }
     return ret;

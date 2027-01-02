@@ -49,6 +49,7 @@ import org.apache.hadoop.ozone.om.helpers.QuotaUtil;
 import org.apache.hadoop.ozone.om.helpers.SnapshotInfo;
 import org.apache.hadoop.ozone.om.helpers.VolumeBucket;
 import org.apache.hadoop.ozone.om.request.OMClientRequest;
+import org.apache.hadoop.ozone.om.request.key.OMKeyRequest;
 import org.apache.hadoop.ozone.om.request.util.OmResponseUtil;
 import org.apache.hadoop.ozone.om.response.OMClientResponse;
 import org.apache.hadoop.ozone.om.response.snapshot.OMSnapshotCreateResponse;
@@ -319,12 +320,7 @@ public class OMSnapshotCreateRequest extends OMClientRequest {
    */
   protected OmBucketInfo getBucketInfo(OMMetadataManager omMetadataManager,
                                        String volume, String bucket) {
-    String bucketKey = omMetadataManager.getBucketKey(volume, bucket);
-
-    CacheValue<OmBucketInfo> value = omMetadataManager.getBucketTable()
-        .getCacheValue(new CacheKey<>(bucketKey));
-
-    return value != null ? value.getCacheValue() : null;
+    return OMKeyRequest.getBucketInfo(omMetadataManager, volume, bucket);
   }
 
   /**

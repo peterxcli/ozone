@@ -73,6 +73,12 @@ public interface DBStore extends UncheckedAutoCloseable, BatchOperationHandler {
   List<Table<?, ?>> listTables();
 
   /**
+   * Pin the same RocksDB version for reads on the calling thread until the returned scope is closed.
+   * This covers the underlying DB only. Table caches and other threads are outside the scope.
+   */
+  UncheckedAutoCloseable openReadSnapshot() throws RocksDatabaseException;
+
+  /**
    * Flush the DB buffer onto persistent storage.
    */
   void flushDB() throws RocksDatabaseException;

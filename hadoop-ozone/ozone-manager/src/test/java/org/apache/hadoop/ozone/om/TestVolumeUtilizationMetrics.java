@@ -28,7 +28,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import java.util.Iterator;
 import java.util.Map;
 import org.apache.hadoop.hdds.utils.db.cache.CacheKey;
 import org.apache.hadoop.hdds.utils.db.cache.CacheValue;
@@ -39,6 +38,7 @@ import org.apache.hadoop.metrics2.MetricsSystem;
 import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.hadoop.ozone.om.VolumeUtilizationMetrics.VolumeMetricsInfo;
 import org.apache.hadoop.ozone.om.helpers.OmVolumeArgs;
+import org.apache.hadoop.ozone.util.ClosableIterator;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -64,7 +64,8 @@ public class TestVolumeUtilizationMetrics {
     Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>> entry2 =
         createMockEntry(VOLUME_NAME_2, QUOTA_IN_BYTES_2, QUOTA_IN_NAMESPACE_2, USED_NAMESPACE_2);
 
-    Iterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>> volumeIterator = mock(Iterator.class);
+    ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>> volumeIterator =
+        mock(ClosableIterator.class);
     when(volumeIterator.hasNext())
         .thenReturn(true)
         .thenReturn(true)

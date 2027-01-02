@@ -38,6 +38,7 @@ import io.opentelemetry.context.Scope;
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.security.GeneralSecurityException;
 import java.security.PrivilegedExceptionAction;
 import java.security.SecureRandom;
@@ -985,6 +986,14 @@ public abstract class OMKeyRequest extends OMClientRequest {
       String volume, String bucket) {
     String bucketKey = omMetadataManager.getBucketKey(volume, bucket);
 
+    if (omMetadataManager.isDirectWriteEnabled()) {
+      try {
+        return omMetadataManager.getBucketTable().getReadCopy(bucketKey);
+      } catch (IOException e) {
+        // A DB failure must not be interpreted as a missing bucket during apply.
+        throw new UncheckedIOException(e);
+      }
+    }
     CacheValue<OmBucketInfo> value = omMetadataManager.getBucketTable()
         .getCacheValue(new CacheKey<>(bucketKey));
 
