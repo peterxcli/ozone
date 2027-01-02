@@ -60,6 +60,7 @@ import org.apache.hadoop.hdds.utils.db.cache.TableCacheUpdateTracker;
 import org.apache.hadoop.ipc_.ProtobufRpcEngine;
 import org.apache.hadoop.ozone.ClientVersion;
 import org.apache.hadoop.ozone.OzoneAcl;
+import org.apache.hadoop.ozone.om.OMMetadataManager;
 import org.apache.hadoop.ozone.om.OmMetadataReader;
 import org.apache.hadoop.ozone.om.OzoneAclUtils;
 import org.apache.hadoop.ozone.om.OzoneManager;
@@ -189,6 +190,7 @@ import org.apache.hadoop.ozone.upgrade.UpgradeFinalization.StatusAndMessages;
 import org.apache.hadoop.ozone.util.PayloadUtils;
 import org.apache.hadoop.ozone.util.ProtobufUtils;
 import org.apache.hadoop.security.UserGroupInformation;
+import org.apache.ratis.util.UncheckedAutoCloseable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -216,7 +218,10 @@ public class OzoneManagerRequestHandler implements RequestHandler {
     OMResponse.Builder responseBuilder = OmResponseUtil.getOMResponseBuilder(
         request);
     final ClientVersion clientVersion = ClientVersion.deserialize(request.getVersion());
-    try {
+    final OMMetadataManager metadata = impl.getMetadataManager();
+    // The Ratis read barrier, when requested, has run before dispatch to this handler.
+    try (UncheckedAutoCloseable ignored = metadata != null && metadata.isDirectWriteEnabled()
+        ? metadata.getStore().openReadSnapshot() : null) {
       switch (cmdType) {
       case CheckVolumeAccess:
         CheckVolumeAccessResponse checkVolumeAccessResponse = checkVolumeAccess(

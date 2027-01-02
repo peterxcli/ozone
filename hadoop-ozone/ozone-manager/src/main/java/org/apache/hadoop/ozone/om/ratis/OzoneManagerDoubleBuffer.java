@@ -22,6 +22,7 @@ import static org.apache.hadoop.ozone.OzoneConsts.TRANSACTION_INFO_KEY;
 import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedList;
@@ -85,6 +86,7 @@ public final class OzoneManagerDoubleBuffer {
   private final FlushNotifier flushNotifier;
 
   private final OMMetadataManager omMetadataManager;
+  private final boolean directWrite;
 
   private final Consumer<TermIndex> updateLastAppliedIndex;
 
@@ -200,6 +202,7 @@ public final class OzoneManagerDoubleBuffer {
     this.readyBuffer = new ConcurrentLinkedQueue<>();
 
     this.omMetadataManager = b.omMetadataManager;
+    this.directWrite = omMetadataManager.isDirectWriteEnabled();
     this.s3SecretManager = b.s3SecretManager;
     this.updateLastAppliedIndex = b.updateLastAppliedIndex;
     this.flushNotifier = b.flushNotifier;
@@ -211,6 +214,9 @@ public final class OzoneManagerDoubleBuffer {
   }
 
   public OzoneManagerDoubleBuffer start() {
+    if (directWrite) {
+      return this;
+    }
     isRunning.set(true);
     daemon.start();
     return this;
@@ -344,7 +350,7 @@ public final class OzoneManagerDoubleBuffer {
     this.afterTransactionInfoRead = hook;
   }
 
-  private void flushBatch(Queue<Entry> buffer) throws IOException {
+  private void flushBatch(Collection<Entry> buffer) throws IOException {
     Map<String, List<Long>> cleanupEpochs = new HashMap<>();
     // Commit transaction info to DB.
     final List<TermIndex> flushedTransactions = buffer.stream()
@@ -393,7 +399,7 @@ public final class OzoneManagerDoubleBuffer {
     metrics.updateFlush(flushedTransactionsSize);
   }
 
-  private void addToBatch(Queue<Entry> buffer, BatchOperation batchOperation) {
+  private void addToBatch(Collection<Entry> buffer, BatchOperation batchOperation) {
     for (Entry entry: buffer) {
       OMClientResponse response = entry.getResponse();
       OMResponse omResponse = response.getOMResponse();
@@ -528,7 +534,17 @@ public final class OzoneManagerDoubleBuffer {
    * Add OmResponseBufferEntry to buffer.
    */
   public synchronized void add(OMClientResponse response, TermIndex termIndex) {
-    currentBuffer.add(new Entry(termIndex, response));
+    final Entry entry = new Entry(termIndex, response);
+    if (directWrite) {
+      // The next apply must see this command, including its TransactionInfo, through RocksDB.
+      try {
+        flushBatch(Collections.singletonList(entry));
+      } catch (IOException e) {
+        terminate(e, 1, response.getOMResponse());
+      }
+      return;
+    }
+    currentBuffer.add(entry);
     notify();
   }
 
@@ -600,8 +616,9 @@ public final class OzoneManagerDoubleBuffer {
     isRunning.set(true);
   }
 
-  CompletableFuture<Integer> awaitFlushAsync() {
-    return flushNotifier.await();
+  synchronized CompletableFuture<Integer> awaitFlushAsync() {
+    // The monitor also guards add(), so any preceding direct commit has already returned.
+    return directWrite ? CompletableFuture.completedFuture(0) : flushNotifier.await();
   }
 
   public void awaitFlush() throws InterruptedException {

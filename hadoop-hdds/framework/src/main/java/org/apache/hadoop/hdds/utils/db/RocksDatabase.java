@@ -93,6 +93,7 @@ public final class RocksDatabase implements Closeable {
   private final Throwable creationStackTrace = new Throwable("Object creation stack trace");
 
   private final ManagedRocksDB db;
+  private final ThreadLocal<ManagedReadOptions> readSnapshot = new ThreadLocal<>();
   private final ManagedDBOptions dbOptions;
   private final ManagedWriteOptions writeOptions;
   private final Map<String, ColumnFamilyDescriptor> descriptors;
@@ -601,7 +602,7 @@ public final class RocksDatabase implements Closeable {
       throws RocksDatabaseException {
     try (UncheckedAutoCloseable ignored = acquire()) {
       final Holder<byte[]> out = new Holder<>();
-      return db.get().keyMayExist(family.getHandle(), key, out) ?
+      return db.get().keyMayExist(family.getHandle(), readOptions(), key, out) ?
           out::getValue : null;
     }
   }
@@ -613,7 +614,7 @@ public final class RocksDatabase implements Closeable {
       // Always pass a duplicate so callers can safely reuse the original key
       // buffer for a follow-up point-get.
       final KeyMayExist result = db.get().keyMayExist(
-          family.getHandle(), key.duplicate(), out);
+          family.getHandle(), readOptions(), key.duplicate(), out);
       switch (result.exists) {
       case kNotExist: return null;
       case kExistsWithValue: return () -> result.valueLength;
@@ -654,9 +655,54 @@ public final class RocksDatabase implements Closeable {
     }
   }
 
+  /** Keep the DB open until both the read options and the native snapshot have been released. */
+  UncheckedAutoCloseable openReadSnapshot() throws RocksDatabaseException {
+    if (readSnapshot.get() != null) {
+      throw new IllegalStateException("A read snapshot is already open for " + name);
+    }
+    final UncheckedAutoCloseable ref = acquire();
+    final ManagedReadOptions options = new ManagedReadOptions();
+    try {
+      options.pinSnapshot(db);
+      readSnapshot.set(options);
+    } catch (RocksDatabaseException | RuntimeException | Error e) {
+      options.close();
+      ref.close();
+      throw e;
+    }
+
+    return () -> {
+      if (readSnapshot.get() != options) {
+        throw new IllegalStateException("Read snapshot must be closed on its owning thread");
+      }
+      readSnapshot.remove();
+      try {
+        options.close();
+      } finally {
+        ref.close();
+      }
+    };
+  }
+
+  boolean hasReadSnapshot() {
+    return readSnapshot.get() != null;
+  }
+
+  private ManagedReadOptions readOptions() {
+    final ManagedReadOptions options = readSnapshot.get();
+    return options == null ? DEFAULT_READ_OPTION : options;
+  }
+
+  private void applySnapshot(ManagedReadOptions options) {
+    final ManagedReadOptions scope = readSnapshot.get();
+    if (scope != null) {
+      options.setSnapshot(scope.snapshot());
+    }
+  }
+
   byte[] get(ColumnFamily family, byte[] key) throws RocksDatabaseException {
     try (UncheckedAutoCloseable ignored = acquire()) {
-      return db.get().get(family.getHandle(), key);
+      return db.get().get(family.getHandle(), readOptions(), key);
     } catch (RocksDBException e) {
       closeOnError(e);
       final String message = "get " + bytes2String(key) + " from " + family;
@@ -670,7 +716,7 @@ public final class RocksDatabase implements Closeable {
       return Collections.emptyList();
     }
     try (UncheckedAutoCloseable ignored = acquire()) {
-      return db.get().multiGetAsList(DEFAULT_READ_OPTION,
+      return db.get().multiGetAsList(readOptions(),
           Collections.nCopies(keys.size(), family.getHandle()), keys);
     } catch (RocksDBException e) {
       closeOnError(e);
@@ -697,7 +743,7 @@ public final class RocksDatabase implements Closeable {
       throws RocksDatabaseException {
     try (UncheckedAutoCloseable ignored = acquire()) {
       final int size = db.get().get(family.getHandle(),
-          DEFAULT_READ_OPTION, key, outValue);
+          readOptions(), key, outValue);
       LOG.trace("get: size={}, remaining={}",
           size, outValue.asReadOnlyBuffer().remaining());
       return size == ManagedRocksDB.NOT_FOUND ? null : size;
@@ -714,7 +760,7 @@ public final class RocksDatabase implements Closeable {
       return Collections.emptyList();
     }
     try (UncheckedAutoCloseable ignored = acquire()) {
-      final List<ByteBufferGetStatus> statuses = db.get().multiGetByteBuffers(DEFAULT_READ_OPTION,
+      final List<ByteBufferGetStatus> statuses = db.get().multiGetByteBuffers(readOptions(),
           Collections.nCopies(keys.size(), family.getHandle()), keys, values);
       if (LOG.isTraceEnabled()) {
         for (ByteBufferGetStatus status: statuses) {
@@ -839,7 +885,7 @@ public final class RocksDatabase implements Closeable {
       throws RocksDatabaseException {
     final UncheckedAutoCloseable ref = acquire();
     try {
-      return managed(db.get().newIterator(family.getHandle()), ref);
+      return managed(db.get().newIterator(family.getHandle(), readOptions()), ref);
     } catch (RuntimeException e) {
       ref.close();
       throw e;
@@ -850,6 +896,7 @@ public final class RocksDatabase implements Closeable {
       boolean fillCache) throws RocksDatabaseException {
     final UncheckedAutoCloseable ref = acquire();
     try (ManagedReadOptions readOptions = new ManagedReadOptions()) {
+      applySnapshot(readOptions);
       readOptions.setFillCache(fillCache);
       return managed(db.get().newIterator(family.getHandle(), readOptions), ref);
     } catch (RuntimeException e) {
@@ -880,6 +927,7 @@ public final class RocksDatabase implements Closeable {
       }
     };
     try {
+      applySnapshot(readOptions);
       readOptions.setFillCache(fillCache);
       readOptions.setIterateUpperBound(upperBoundSlice);
       return managed(db.get().newIterator(family.getHandle(), readOptions), release);

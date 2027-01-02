@@ -17,7 +17,6 @@
 
 package org.apache.hadoop.ozone.om;
 
-import java.util.Iterator;
 import java.util.Map.Entry;
 import org.apache.hadoop.hdds.annotation.InterfaceAudience;
 import org.apache.hadoop.hdds.utils.db.cache.CacheKey;
@@ -30,6 +29,7 @@ import org.apache.hadoop.metrics2.annotation.Metrics;
 import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.om.helpers.OmBucketInfo;
+import org.apache.hadoop.ozone.util.ClosableIterator;
 
 /**
  * A class for collecting and reporting bucket utilization metrics.
@@ -64,33 +64,34 @@ public class BucketUtilizationMetrics implements MetricsSource {
 
   @Override
   public void getMetrics(MetricsCollector collector, boolean all) {
-    Iterator<Entry<CacheKey<String>, CacheValue<OmBucketInfo>>> bucketIterator = metadataManager.getBucketIterator();
+    try (ClosableIterator<Entry<CacheKey<String>, CacheValue<OmBucketInfo>>> bucketIterator =
+             metadataManager.getBucketIterator()) {
+      while (bucketIterator.hasNext()) {
+        Entry<CacheKey<String>, CacheValue<OmBucketInfo>> entry = bucketIterator.next();
+        OmBucketInfo bucketInfo = entry.getValue().getCacheValue();
+        if (bucketInfo == null) {
+          continue;
+        }
 
-    while (bucketIterator.hasNext()) {
-      Entry<CacheKey<String>, CacheValue<OmBucketInfo>> entry = bucketIterator.next();
-      OmBucketInfo bucketInfo = entry.getValue().getCacheValue();
-      if (bucketInfo == null) {
-        continue;
+        long availableSpace;
+        long quotaInBytes = bucketInfo.getQuotaInBytes();
+        if (quotaInBytes == -1) {
+          availableSpace = quotaInBytes;
+        } else {
+          availableSpace = Math.max(bucketInfo.getQuotaInBytes() - bucketInfo.getTotalBucketSpace(), 0);
+        }
+
+        collector.addRecord(SOURCE)
+            .setContext("Bucket metrics")
+            .tag(BucketMetricsInfo.VolumeName, bucketInfo.getVolumeName())
+            .tag(BucketMetricsInfo.BucketName, bucketInfo.getBucketName())
+            .addGauge(BucketMetricsInfo.BucketUsedBytes, bucketInfo.getUsedBytes())
+            .addGauge(BucketMetricsInfo.BucketSnapshotUsedBytes, bucketInfo.getSnapshotUsedBytes())
+            .addGauge(BucketMetricsInfo.BucketQuotaBytes, bucketInfo.getQuotaInBytes())
+            .addGauge(BucketMetricsInfo.BucketQuotaNamespace, bucketInfo.getQuotaInNamespace())
+            .addGauge(BucketMetricsInfo.BucketUsedNamespace, bucketInfo.getUsedNamespace())
+            .addGauge(BucketMetricsInfo.BucketAvailableBytes, availableSpace);
       }
-
-      long availableSpace;
-      long quotaInBytes = bucketInfo.getQuotaInBytes();
-      if (quotaInBytes == -1) {
-        availableSpace = quotaInBytes;
-      } else {
-        availableSpace = Math.max(bucketInfo.getQuotaInBytes() - bucketInfo.getTotalBucketSpace(), 0);
-      }
-
-      collector.addRecord(SOURCE)
-          .setContext("Bucket metrics")
-          .tag(BucketMetricsInfo.VolumeName, bucketInfo.getVolumeName())
-          .tag(BucketMetricsInfo.BucketName, bucketInfo.getBucketName())
-          .addGauge(BucketMetricsInfo.BucketUsedBytes, bucketInfo.getUsedBytes())
-          .addGauge(BucketMetricsInfo.BucketSnapshotUsedBytes, bucketInfo.getSnapshotUsedBytes())
-          .addGauge(BucketMetricsInfo.BucketQuotaBytes, bucketInfo.getQuotaInBytes())
-          .addGauge(BucketMetricsInfo.BucketQuotaNamespace, bucketInfo.getQuotaInNamespace())
-          .addGauge(BucketMetricsInfo.BucketUsedNamespace, bucketInfo.getUsedNamespace())
-          .addGauge(BucketMetricsInfo.BucketAvailableBytes, availableSpace);
     }
   }
 
