@@ -57,6 +57,7 @@ import org.apache.hadoop.hdds.utils.db.managed.ManagedRocksObjectUtils;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedSlice;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedTransactionLogIterator;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedWriteBatch;
+import org.apache.hadoop.hdds.utils.db.managed.ManagedWriteBatchWithIndex;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedWriteOptions;
 import org.apache.ozone.rocksdiff.RocksDiffUtils;
 import org.apache.ratis.util.MemoizedSupplier;
@@ -93,6 +94,10 @@ public final class RocksDatabase implements Closeable {
   private final Throwable creationStackTrace = new Throwable("Object creation stack trace");
 
   private final ManagedRocksDB db;
+  private final ThreadLocal<IndexedBatch> indexedBatch = new ThreadLocal<>();
+  private final Object publicationLock = new Object();
+  private IndexedBatch published;
+  private final ThreadLocal<ManagedReadOptions> readSnapshot = new ThreadLocal<>();
   private final ManagedDBOptions dbOptions;
   private final ManagedWriteOptions writeOptions;
   private final Map<String, ColumnFamilyDescriptor> descriptors;
@@ -600,8 +605,11 @@ public final class RocksDatabase implements Closeable {
   Supplier<byte[]> keyMayExist(ColumnFamily family, byte[] key)
       throws RocksDatabaseException {
     try (UncheckedAutoCloseable ignored = acquire()) {
+      if (indexedBatch.get() != null) {
+        return () -> null; // Force a point get that includes the batch.
+      }
       final Holder<byte[]> out = new Holder<>();
-      return db.get().keyMayExist(family.getHandle(), key, out) ?
+      return db.get().keyMayExist(family.getHandle(), readOptions(), key, out) ?
           out::getValue : null;
     }
   }
@@ -609,11 +617,14 @@ public final class RocksDatabase implements Closeable {
   Supplier<Integer> keyMayExist(ColumnFamily family,
       ByteBuffer key, ByteBuffer out) throws RocksDatabaseException {
     try (UncheckedAutoCloseable ignored = acquire()) {
+      if (indexedBatch.get() != null) {
+        return () -> null;
+      }
       // keyMayExist may advance the input ByteBuffer position in native code.
       // Always pass a duplicate so callers can safely reuse the original key
       // buffer for a follow-up point-get.
       final KeyMayExist result = db.get().keyMayExist(
-          family.getHandle(), key.duplicate(), out);
+          family.getHandle(), readOptions(), key.duplicate(), out);
       switch (result.exists) {
       case kNotExist: return null;
       case kExistsWithValue: return () -> result.valueLength;
@@ -654,9 +665,189 @@ public final class RocksDatabase implements Closeable {
     }
   }
 
+  /**
+   * A group has two native indexes. The read index includes a preceding group whose DB write may still
+   * be outstanding. The delta contains only this group's mutations. When the next writer starts it can
+   * take the delta as its initial read index, without mutating anything a reader has pinned.
+   *
+   * Publication, handoff and reference counts are guarded by publicationLock. Neither native lookups nor
+   * WAL writes require that lock. The OM apply thread waits for the preceding write before starting another group.
+   */
+  final class IndexedBatch implements BatchOperation {
+    private final UncheckedAutoCloseable ref;
+    private final ManagedWriteBatchWithIndex index;
+    private ManagedWriteBatchWithIndex delta = new ManagedWriteBatchWithIndex();
+    private final ManagedReadOptions base = new ManagedReadOptions();
+    private ManagedWriteBatch write;
+    private int references = 1;
+    private boolean closed;
+
+    private IndexedBatch(UncheckedAutoCloseable ref) {
+      this.ref = ref;
+      synchronized (publicationLock) {
+        if (published == null) {
+          index = new ManagedWriteBatchWithIndex();
+        } else {
+          index = published.delta;
+          published.delta = null;
+        }
+      }
+    }
+
+    private void checkMutable(ColumnFamily family) {
+      if (indexedBatch.get() != this || write != null || columnFamilies.get(family.getName()) != family) {
+        throw new IllegalStateException("Expected the active indexed batch for " + family);
+      }
+    }
+
+    void put(ColumnFamily family, byte[] key, byte[] value) {
+      checkMutable(family);
+      try {
+        index.put(family.getHandle(), key, value);
+        delta.put(family.getHandle(), key, value);
+      } catch (RocksDBException e) {
+        throw new IllegalStateException("Cannot stage put in " + family, e);
+      }
+    }
+
+    void delete(ColumnFamily family, byte[] key) {
+      checkMutable(family);
+      try {
+        index.delete(family.getHandle(), key);
+        delta.delete(family.getHandle(), key);
+      } catch (RocksDBException e) {
+        throw new IllegalStateException("Cannot stage delete in " + family, e);
+      }
+    }
+
+    @Override
+    public void close() {
+      synchronized (publicationLock) {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        if (published == this) {
+          published = null;
+        }
+        if (indexedBatch.get() == this && readSnapshot.get() == null) {
+          indexedBatch.remove();
+        }
+        if (write != null) {
+          write.close();
+        }
+        if (delta != null) {
+          delta.close();
+        }
+        release();
+      }
+    }
+
+    private void release() {
+      if (--references == 0) {
+        try {
+          base.close();
+          index.close();
+        } finally {
+          ref.close();
+        }
+      }
+    }
+  }
+
+  void publishBatch(IndexedBatch batch) throws RocksDatabaseException {
+    if (indexedBatch.get() != batch || batch.write != null) {
+      throw new IllegalStateException("Expected an unpublished batch for " + name);
+    }
+    try {
+      batch.write = batch.delta.copyForWrite();
+    } catch (RocksDBException e) {
+      throw toRocksDatabaseException(this, "publishBatch", e);
+    }
+    batch.base.pinSnapshot(db);
+    synchronized (publicationLock) {
+      published = batch;
+      indexedBatch.remove();
+    }
+  }
+
+  IndexedBatch newIndexedBatch() throws RocksDatabaseException {
+    if (indexedBatch.get() != null || readSnapshot.get() != null) {
+      throw new IllegalStateException("An indexed batch or read snapshot is already open for " + name);
+    }
+    final IndexedBatch batch = new IndexedBatch(acquire());
+    indexedBatch.set(batch);
+    return batch;
+  }
+
+  void commitIndexedBatch(IndexedBatch batch) throws RocksDatabaseException {
+    if (batch.write == null || batch.closed) {
+      throw new IllegalStateException("Expected a published batch for " + name);
+    }
+    batchWrite(batch.write);
+  }
+
+  /** Keep the DB open until both the read options and the native snapshot have been released. */
+  UncheckedAutoCloseable openReadSnapshot() throws RocksDatabaseException {
+    if (readSnapshot.get() != null || indexedBatch.get() != null) {
+      throw new IllegalStateException("A read snapshot is already open for " + name);
+    }
+    final UncheckedAutoCloseable ref = acquire();
+    final ManagedReadOptions options = new ManagedReadOptions();
+    try {
+      synchronized (publicationLock) {
+        if (published == null) {
+          options.pinSnapshot(db);
+        } else {
+          options.setSnapshot(published.base.snapshot());
+          indexedBatch.set(published);
+          published.references++;
+        }
+      }
+      readSnapshot.set(options);
+    } catch (RocksDatabaseException | RuntimeException | Error e) {
+      options.close();
+      ref.close();
+      throw e;
+    }
+
+    return () -> {
+      if (readSnapshot.get() != options) {
+        throw new IllegalStateException("Read snapshot must be closed on its owning thread");
+      }
+      readSnapshot.remove();
+      try {
+        options.close();
+        IndexedBatch pinned = indexedBatch.get();
+        if (pinned != null) {
+          indexedBatch.remove();
+          synchronized (publicationLock) {
+            pinned.release();
+          }
+        }
+      } finally {
+        ref.close();
+      }
+    };
+  }
+
+  private ManagedReadOptions readOptions() {
+    final ManagedReadOptions options = readSnapshot.get();
+    return options == null ? DEFAULT_READ_OPTION : options;
+  }
+
+  private void applySnapshot(ManagedReadOptions options) {
+    final ManagedReadOptions scope = readSnapshot.get();
+    if (scope != null) {
+      options.setSnapshot(scope.snapshot());
+    }
+  }
+
   byte[] get(ColumnFamily family, byte[] key) throws RocksDatabaseException {
     try (UncheckedAutoCloseable ignored = acquire()) {
-      return db.get().get(family.getHandle(), key);
+      final IndexedBatch batch = indexedBatch.get();
+      return batch == null ? db.get().get(family.getHandle(), readOptions(), key)
+          : batch.index.getFromBatchAndDB(db.get(), family.getHandle(), readOptions(), key);
     } catch (RocksDBException e) {
       closeOnError(e);
       final String message = "get " + bytes2String(key) + " from " + family;
@@ -670,7 +861,14 @@ public final class RocksDatabase implements Closeable {
       return Collections.emptyList();
     }
     try (UncheckedAutoCloseable ignored = acquire()) {
-      return db.get().multiGetAsList(DEFAULT_READ_OPTION,
+      if (indexedBatch.get() != null) {
+        List<byte[]> result = new ArrayList<>(keys.size());
+        for (byte[] key : keys) {
+          result.add(get(family, key));
+        }
+        return result;
+      }
+      return db.get().multiGetAsList(readOptions(),
           Collections.nCopies(keys.size(), family.getHandle()), keys);
     } catch (RocksDBException e) {
       closeOnError(e);
@@ -696,8 +894,16 @@ public final class RocksDatabase implements Closeable {
   Integer get(ColumnFamily family, ByteBuffer key, ByteBuffer outValue)
       throws RocksDatabaseException {
     try (UncheckedAutoCloseable ignored = acquire()) {
+      if (indexedBatch.get() != null) {
+        final byte[] value = get(family, RDBTable.toArray(key));
+        if (value == null) {
+          return null;
+        }
+        outValue.duplicate().put(value, 0, Math.min(value.length, outValue.remaining()));
+        return value.length;
+      }
       final int size = db.get().get(family.getHandle(),
-          DEFAULT_READ_OPTION, key, outValue);
+          readOptions(), key, outValue);
       LOG.trace("get: size={}, remaining={}",
           size, outValue.asReadOnlyBuffer().remaining());
       return size == ManagedRocksDB.NOT_FOUND ? null : size;
@@ -714,7 +920,7 @@ public final class RocksDatabase implements Closeable {
       return Collections.emptyList();
     }
     try (UncheckedAutoCloseable ignored = acquire()) {
-      final List<ByteBufferGetStatus> statuses = db.get().multiGetByteBuffers(DEFAULT_READ_OPTION,
+      final List<ByteBufferGetStatus> statuses = db.get().multiGetByteBuffers(readOptions(),
           Collections.nCopies(keys.size(), family.getHandle()), keys, values);
       if (LOG.isTraceEnabled()) {
         for (ByteBufferGetStatus status: statuses) {
@@ -835,11 +1041,45 @@ public final class RocksDatabase implements Closeable {
     }
   }
 
+  boolean hasReadSnapshot() {
+    return readSnapshot.get() != null;
+  }
+
+  boolean hasIndexedBatch() {
+    return indexedBatch.get() != null;
+  }
+
+  private ManagedRocksIterator iterator(ColumnFamily family, ManagedReadOptions options, UncheckedAutoCloseable ref) {
+    final IndexedBatch batch = indexedBatch.get();
+    if (batch == null) {
+      return managed(db.get().newIterator(family.getHandle(), options), ref);
+    }
+    synchronized (publicationLock) {
+      batch.references++;
+    }
+    try {
+      return batch.index.iterator(db, family.getHandle(), options, () -> {
+        try {
+          synchronized (publicationLock) {
+            batch.release();
+          }
+        } finally {
+          ref.close();
+        }
+      });
+    } catch (RuntimeException e) {
+      synchronized (publicationLock) {
+        batch.release();
+      }
+      throw e;
+    }
+  }
+
   public ManagedRocksIterator newIterator(ColumnFamily family)
       throws RocksDatabaseException {
     final UncheckedAutoCloseable ref = acquire();
     try {
-      return managed(db.get().newIterator(family.getHandle()), ref);
+      return iterator(family, readOptions(), ref);
     } catch (RuntimeException e) {
       ref.close();
       throw e;
@@ -850,8 +1090,9 @@ public final class RocksDatabase implements Closeable {
       boolean fillCache) throws RocksDatabaseException {
     final UncheckedAutoCloseable ref = acquire();
     try (ManagedReadOptions readOptions = new ManagedReadOptions()) {
+      applySnapshot(readOptions);
       readOptions.setFillCache(fillCache);
-      return managed(db.get().newIterator(family.getHandle(), readOptions), ref);
+      return iterator(family, readOptions, ref);
     } catch (RuntimeException e) {
       ref.close();
       throw e;
@@ -880,9 +1121,10 @@ public final class RocksDatabase implements Closeable {
       }
     };
     try {
+      applySnapshot(readOptions);
       readOptions.setFillCache(fillCache);
       readOptions.setIterateUpperBound(upperBoundSlice);
-      return managed(db.get().newIterator(family.getHandle(), readOptions), release);
+      return iterator(family, readOptions, release);
     } catch (RuntimeException e) {
       release.close();
       throw e;

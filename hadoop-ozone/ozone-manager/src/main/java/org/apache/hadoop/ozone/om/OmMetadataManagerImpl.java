@@ -140,6 +140,7 @@ import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyArgs
 import org.apache.hadoop.ozone.security.OzoneTokenIdentifier;
 import org.apache.hadoop.ozone.snapshot.ListSnapshotResponse;
 import org.apache.hadoop.ozone.storage.proto.OzoneManagerStorageProtos.PersistedUserVolumeInfo;
+import org.apache.hadoop.ozone.util.ClosableIterator;
 import org.apache.hadoop.util.Time;
 import org.apache.ozone.compaction.log.CompactionLogEntry;
 import org.apache.ratis.util.ExitUtils;
@@ -155,6 +156,7 @@ public class OmMetadataManagerImpl implements OMMetadataManager,
       LoggerFactory.getLogger(OmMetadataManagerImpl.class);
 
   private DBStore store;
+  private boolean directWriteEnabled;
 
   private final IOzoneManagerLock lock;
   private final HierarchicalResourceLockManager hierarchicalLockManager;
@@ -463,6 +465,7 @@ public class OmMetadataManagerImpl implements OMMetadataManager,
       int maxOpenFiles = configuration.getInt(OZONE_OM_DB_MAX_OPEN_FILES,
           OZONE_OM_DB_MAX_OPEN_FILES_DEFAULT);
 
+      directWriteEnabled = configuration.getObject(OmConfig.class).isDirectWriteEnabled();
       this.store = loadDB(configuration, metaDir, maxOpenFiles, lock);
 
       initializeOmTables(CacheType.FULL_CACHE, true);
@@ -499,11 +502,10 @@ public class OmMetadataManagerImpl implements OMMetadataManager,
 
     userTable = initializer.get(OMDBDefinition.USER_TABLE_DEF);
 
-    volumeTable = initializer.getWithDbCache(OMDBDefinition.VOLUME_TABLE_DEF);
-    bucketTable = initializer.getWithDbCache(OMDBDefinition.BUCKET_TABLE_DEF);
-    keyTable = initializer.get(OMDBDefinition.KEY_TABLE_DEF);
-
-    openKeyTable = initializer.get(OMDBDefinition.OPEN_KEY_TABLE_DEF);
+    volumeTable = initializer.getNamespaceTable(OMDBDefinition.VOLUME_TABLE_DEF, cacheType);
+    bucketTable = initializer.getNamespaceTable(OMDBDefinition.BUCKET_TABLE_DEF, cacheType);
+    keyTable = initializer.getNamespaceTable(OMDBDefinition.KEY_TABLE_DEF, CacheType.PARTIAL_CACHE);
+    openKeyTable = initializer.getNamespaceTable(OMDBDefinition.OPEN_KEY_TABLE_DEF, CacheType.PARTIAL_CACHE);
     multipartInfoTable = initializer.get(OMDBDefinition.MULTIPART_INFO_TABLE_DEF);
     multipartPartsTable = initializer.get(OMDBDefinition.MULTIPART_PARTS_TABLE_DEF);
     deletedTable = initializer.get(OMDBDefinition.DELETED_TABLE_DEF);
@@ -578,6 +580,11 @@ public class OmMetadataManagerImpl implements OMMetadataManager,
   @Override
   public DBStore getStore() {
     return store;
+  }
+
+  @Override
+  public boolean isDirectWriteEnabled() {
+    return directWriteEnabled;
   }
 
   @Override
@@ -976,58 +983,92 @@ public class OmMetadataManagerImpl implements OMMetadataManager,
     }
     int currentCount = 0;
 
+    try (ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>>> iterator =
+             namespaceIterator(bucketTable, seekPrefix)) {
+      while (currentCount < maxNumOfBuckets && iterator.hasNext()) {
+        Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>> entry =
+            iterator.next();
 
-    // For Bucket it is full cache, so we can just iterate in-memory table
-    // cache.
-    Iterator<Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>>> iterator =
-        bucketTable.cacheIterator();
+        String key = entry.getKey().getCacheKey();
+        OmBucketInfo omBucketInfo = entry.getValue().getCacheValue();
+        // Making sure that entry in cache is not for delete bucket request.
 
+        if (omBucketInfo != null) {
+          if (key.equals(startKey) && skipStartKey) {
+            continue;
+          }
 
-    while (currentCount < maxNumOfBuckets && iterator.hasNext()) {
-      Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>> entry =
-          iterator.next();
-
-      String key = entry.getKey().getCacheKey();
-      OmBucketInfo omBucketInfo = entry.getValue().getCacheValue();
-      // Making sure that entry in cache is not for delete bucket request.
-
-      if (omBucketInfo != null) {
-        if (key.equals(startKey) && skipStartKey) {
-          continue;
-        }
-
-        // We should return only the keys, whose keys match with prefix and
-        // the keys after the startBucket.
-        if (key.startsWith(seekPrefix) && key.compareTo(startKey) >= 0) {
-          if (!hasSnapshot) {
-            // Snapshot filter off
-            result.add(omBucketInfo);
-            currentCount++;
-          } else if (
-              Objects.nonNull(
-                  snapshotChainManager.getLatestPathSnapshotId(volumeName +
-                      OM_KEY_PREFIX + omBucketInfo.getBucketName()))) {
-            // Snapshot filter on.
-            // Add to result list only when the bucket has at least one snapshot
-            result.add(omBucketInfo);
-            currentCount++;
+          // We should return only the keys, whose keys match with prefix and
+          // the keys after the startBucket.
+          if (key.startsWith(seekPrefix) && key.compareTo(startKey) >= 0) {
+            if (!hasSnapshot) {
+              // Snapshot filter off
+              result.add(omBucketInfo);
+              currentCount++;
+            } else if (
+                Objects.nonNull(
+                    snapshotChainManager.getLatestPathSnapshotId(volumeName +
+                        OM_KEY_PREFIX + omBucketInfo.getBucketName()))) {
+              // Snapshot filter on.
+              // Add to result list only when the bucket has at least one snapshot
+              result.add(omBucketInfo);
+              currentCount++;
+            }
           }
         }
       }
+    } catch (UncheckedIOException e) {
+      throw e.getCause();
     }
     return result;
   }
 
   @Override
-  public Iterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>>
-      getVolumeIterator() {
-    return volumeTable.cacheIterator();
+  public ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>> getVolumeIterator() {
+    return namespaceIterator(volumeTable, null);
   }
 
   @Override
-  public Iterator<Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>>>
-      getBucketIterator() {
-    return bucketTable.cacheIterator();
+  public ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>>> getBucketIterator() {
+    return namespaceIterator(bucketTable, null);
+  }
+
+  /** Preserve the cache iterator contract for listings, quota repair, trash and metrics. */
+  private <V> ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<V>>> namespaceIterator(
+      Table<String, V> table, String prefix) {
+    final Table.KeyValueIterator<String, V> rows;
+    try {
+      rows = directWriteEnabled ? table.iterator(prefix) : null;
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    final Iterator<Map.Entry<CacheKey<String>, CacheValue<V>>> cache = rows == null ? table.cacheIterator() : null;
+    return new ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<V>>>() {
+      @Override
+      public boolean hasNext() {
+        return rows != null ? rows.hasNext() : cache.hasNext();
+      }
+
+      @Override
+      public Map.Entry<CacheKey<String>, CacheValue<V>> next() {
+        if (rows == null) {
+          return cache.next();
+        }
+        final KeyValue<String, V> row = rows.next();
+        return Map.entry(new CacheKey<>(row.getKey()), CacheValue.get(-1, row.getValue()));
+      }
+
+      @Override
+      public void close() {
+        if (rows != null) {
+          try {
+            rows.close();
+          } catch (IOException e) {
+            throw new UncheckedIOException(e);
+          }
+        }
+      }
+    };
   }
 
   @Override
@@ -1381,39 +1422,38 @@ public class OmMetadataManagerImpl implements OMMetadataManager,
     /**
      * @return list of all volumes.
      */
-  private List<OmVolumeArgs> listAllVolumes(String prefix, String startKey,
-      int maxKeys) {
+  private List<OmVolumeArgs> listAllVolumes(String prefix, String startKey, int maxKeys) throws IOException {
     List<OmVolumeArgs> result = Lists.newArrayList();
-
-    /* volumeTable is full-cache, so we use cacheIterator. */
-    Iterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>>
-        cacheIterator = getVolumeTable().cacheIterator();
 
     String volumeName;
     OmVolumeArgs omVolumeArgs;
     boolean prefixIsEmpty = Strings.isNullOrEmpty(prefix);
     boolean startKeyIsEmpty = Strings.isNullOrEmpty(startKey);
-    while (cacheIterator.hasNext() && result.size() < maxKeys) {
-      Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>> entry =
-          cacheIterator.next();
-      omVolumeArgs = entry.getValue().getCacheValue();
-      if (omVolumeArgs == null) {
-        continue;
-      }
-      volumeName = omVolumeArgs.getVolume();
-
-      if (!prefixIsEmpty && !volumeName.startsWith(prefix)) {
-        continue;
-      }
-
-      if (!startKeyIsEmpty) {
-        if (volumeName.equals(startKey)) {
-          startKeyIsEmpty = true;
+    try (ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>> cacheIterator = getVolumeIterator()) {
+      while (cacheIterator.hasNext() && result.size() < maxKeys) {
+        Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>> entry =
+            cacheIterator.next();
+        omVolumeArgs = entry.getValue().getCacheValue();
+        if (omVolumeArgs == null) {
+          continue;
         }
-        continue;
-      }
+        volumeName = omVolumeArgs.getVolume();
 
-      result.add(omVolumeArgs);
+        if (!prefixIsEmpty && !volumeName.startsWith(prefix)) {
+          continue;
+        }
+
+        if (!startKeyIsEmpty) {
+          if (volumeName.equals(startKey)) {
+            startKeyIsEmpty = true;
+          }
+          continue;
+        }
+
+        result.add(omVolumeArgs);
+      }
+    } catch (UncheckedIOException e) {
+      throw e.getCause();
     }
 
     return result;
@@ -1650,11 +1690,14 @@ public class OmMetadataManagerImpl implements OMMetadataManager,
   @Override
   public long countLiveBuckets() throws IOException {
     long count = 0;
-    Iterator<Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>>> iterator = getBucketIterator();
-    while (iterator.hasNext()) {
-      if (iterator.next().getValue().getCacheValue() != null) {
-        count++;
+    try (ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmBucketInfo>>> iterator = getBucketIterator()) {
+      while (iterator.hasNext()) {
+        if (iterator.next().getValue().getCacheValue() != null) {
+          count++;
+        }
       }
+    } catch (UncheckedIOException e) {
+      throw e.getCause();
     }
     return count;
   }
@@ -2197,6 +2240,11 @@ public class OmMetadataManagerImpl implements OMMetadataManager,
     <KEY, VALUE> Table<KEY, VALUE> get(DBColumnFamilyDefinition<KEY, VALUE> definition)
         throws IOException {
       return get(definition.getTable(store));
+    }
+
+    <V> Table<String, V> getNamespaceTable(DBColumnFamilyDefinition<String, V> definition, CacheType type)
+        throws IOException {
+      return get(definition.getTable(store, directWriteEnabled ? CacheType.NO_CACHE : type));
     }
 
     /**

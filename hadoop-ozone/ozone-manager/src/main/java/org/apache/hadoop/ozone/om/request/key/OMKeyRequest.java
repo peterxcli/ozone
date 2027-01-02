@@ -38,6 +38,7 @@ import io.opentelemetry.context.Scope;
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.security.GeneralSecurityException;
 import java.security.PrivilegedExceptionAction;
 import java.security.SecureRandom;
@@ -84,6 +85,7 @@ import org.apache.hadoop.ozone.om.OMMetadataManager;
 import org.apache.hadoop.ozone.om.OmConfig;
 import org.apache.hadoop.ozone.om.OzoneConfigUtil;
 import org.apache.hadoop.ozone.om.OzoneManager;
+import org.apache.hadoop.ozone.om.OzoneManagerUtils;
 import org.apache.hadoop.ozone.om.PrefixManager;
 import org.apache.hadoop.ozone.om.ResolvedBucket;
 import org.apache.hadoop.ozone.om.exceptions.OMException;
@@ -301,6 +303,18 @@ public abstract class OMKeyRequest extends OMClientRequest {
   protected UserGroupInformation getRemoteUser() throws IOException {
     UserGroupInformation ugi = Server.getRemoteUser();
     return (ugi != null) ? ugi : UserGroupInformation.getCurrentUser();
+  }
+
+  /** In direct mode the decoded bucket is already a private copy. Reuse it for the layout check and update. */
+  protected OmBucketInfo validatedBucketForUpdate(OMMetadataManager metadata, String volume, String bucket)
+      throws IOException {
+    if (!metadata.isDirectWriteEnabled()) {
+      validateBucketAndVolume(metadata, volume, bucket);
+      return getBucketInfoForUpdate(metadata, volume, bucket);
+    }
+    OmBucketInfo info = OzoneManagerUtils.getBucketInfo(metadata, volume, bucket);
+    OMClientRequestUtils.checkClientRequestPrecondition(info.getBucketLayout(), getBucketLayout());
+    return info;
   }
 
   /**
@@ -985,6 +999,14 @@ public abstract class OMKeyRequest extends OMClientRequest {
       String volume, String bucket) {
     String bucketKey = omMetadataManager.getBucketKey(volume, bucket);
 
+    if (omMetadataManager.isDirectWriteEnabled()) {
+      try {
+        return omMetadataManager.getBucketTable().getReadCopy(bucketKey);
+      } catch (IOException e) {
+        // A DB failure must not be interpreted as a missing bucket during apply.
+        throw new UncheckedIOException(e);
+      }
+    }
     CacheValue<OmBucketInfo> value = omMetadataManager.getBucketTable()
         .getCacheValue(new CacheKey<>(bucketKey));
 

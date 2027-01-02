@@ -17,7 +17,6 @@
 
 package org.apache.hadoop.ozone.om;
 
-import java.util.Iterator;
 import java.util.Map.Entry;
 import org.apache.hadoop.hdds.annotation.InterfaceAudience;
 import org.apache.hadoop.hdds.utils.db.cache.CacheKey;
@@ -30,6 +29,7 @@ import org.apache.hadoop.metrics2.annotation.Metrics;
 import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.om.helpers.OmVolumeArgs;
+import org.apache.hadoop.ozone.util.ClosableIterator;
 import org.apache.hadoop.ozone.util.MetricUtil;
 
 /**
@@ -68,22 +68,22 @@ public class VolumeUtilizationMetrics implements MetricsSource {
 
   @Override
   public void getMetrics(MetricsCollector collector, boolean all) {
-    Iterator<Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>> volumeIterator =
-        metadataManager.getVolumeIterator();
+    try (ClosableIterator<Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>> volumeIterator =
+             metadataManager.getVolumeIterator()) {
+      while (volumeIterator.hasNext()) {
+        Entry<CacheKey<String>, CacheValue<OmVolumeArgs>> entry = volumeIterator.next();
+        OmVolumeArgs volumeArgs = entry.getValue().getCacheValue();
+        if (volumeArgs == null) {
+          continue;
+        }
 
-    while (volumeIterator.hasNext()) {
-      Entry<CacheKey<String>, CacheValue<OmVolumeArgs>> entry = volumeIterator.next();
-      OmVolumeArgs volumeArgs = entry.getValue().getCacheValue();
-      if (volumeArgs == null) {
-        continue;
+        collector.addRecord(SOURCE)
+            .setContext("Volume metrics")
+            .tag(VolumeMetricsInfo.VolumeName, volumeArgs.getVolume())
+            .addGauge(VolumeMetricsInfo.VolumeQuotaBytes, volumeArgs.getQuotaInBytes())
+            .addGauge(VolumeMetricsInfo.VolumeQuotaNamespace, volumeArgs.getQuotaInNamespace())
+            .addGauge(VolumeMetricsInfo.VolumeUsedNamespace, volumeArgs.getUsedNamespace());
       }
-
-      collector.addRecord(SOURCE)
-          .setContext("Volume metrics")
-          .tag(VolumeMetricsInfo.VolumeName, volumeArgs.getVolume())
-          .addGauge(VolumeMetricsInfo.VolumeQuotaBytes, volumeArgs.getQuotaInBytes())
-          .addGauge(VolumeMetricsInfo.VolumeQuotaNamespace, volumeArgs.getQuotaInNamespace())
-          .addGauge(VolumeMetricsInfo.VolumeUsedNamespace, volumeArgs.getUsedNamespace());
     }
   }
 

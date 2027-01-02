@@ -25,7 +25,6 @@ import static org.apache.hadoop.ozone.om.lock.OzoneManagerLock.LeveledResource.V
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import org.apache.hadoop.hdds.utils.db.cache.CacheKey;
@@ -43,6 +42,7 @@ import org.apache.hadoop.ozone.om.response.OMClientResponse;
 import org.apache.hadoop.ozone.om.response.volume.OMQuotaRepairResponse;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.OMRequest;
+import org.apache.hadoop.ozone.util.ClosableIterator;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -173,43 +173,44 @@ public class OMQuotaRepairRequest extends OMClientRequest {
       OMMetadataManager metadataManager, long transactionLogIndex) throws IOException {
     LOG.info("Starting volume quota support update");
     Map<String, OmVolumeArgs> volUpdateMap = new HashMap<>();
-    // The volume table is fully cached; iterate the cache to see volume changes not flushed yet.
-    Iterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>> iterator = metadataManager.getVolumeIterator();
-    while (iterator.hasNext()) {
-      Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>> entry = iterator.next();
-      String volumeKey = entry.getKey().getCacheKey();
-      OmVolumeArgs omVolumeArgs = entry.getValue().getCacheValue();
-      if (omVolumeArgs == null || !(omVolumeArgs.getQuotaInBytes() == OLD_QUOTA_DEFAULT
-          || omVolumeArgs.getQuotaInNamespace() == OLD_QUOTA_DEFAULT)) {
-        continue;
-      }
-      mergeOmLockDetails(metadataManager.getLock().acquireWriteLock(
-          VOLUME_LOCK, omVolumeArgs.getVolume()));
-      boolean acquiredVolumeLock = getOmLockDetails().isLockAcquired();
-      try {
-        OmVolumeArgs currentVolumeArgs = metadataManager.getVolumeTable().get(volumeKey);
-        if (currentVolumeArgs == null) {
+    try (ClosableIterator<Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>>> iterator =
+             metadataManager.getVolumeIterator()) {
+      while (iterator.hasNext()) {
+        Map.Entry<CacheKey<String>, CacheValue<OmVolumeArgs>> entry = iterator.next();
+        String volumeKey = entry.getKey().getCacheKey();
+        OmVolumeArgs omVolumeArgs = entry.getValue().getCacheValue();
+        if (omVolumeArgs == null || !(omVolumeArgs.getQuotaInBytes() == OLD_QUOTA_DEFAULT
+            || omVolumeArgs.getQuotaInNamespace() == OLD_QUOTA_DEFAULT)) {
           continue;
         }
-        OmVolumeArgs.Builder builder = currentVolumeArgs.toBuilder();
-        boolean isQuotaReset = false;
-        if (currentVolumeArgs.getQuotaInBytes() == OLD_QUOTA_DEFAULT) {
-          builder.setQuotaInBytes(QUOTA_RESET);
-          isQuotaReset = true;
-        }
-        if (currentVolumeArgs.getQuotaInNamespace() == OLD_QUOTA_DEFAULT) {
-          builder.setQuotaInNamespace(QUOTA_RESET);
-          isQuotaReset = true;
-        }
-        if (isQuotaReset) {
-          OmVolumeArgs updated = builder.build();
-          metadataManager.getVolumeTable().addCacheEntry(
-              new CacheKey<>(volumeKey), CacheValue.get(transactionLogIndex, updated));
-          volUpdateMap.put(volumeKey, updated);
-        }
-      } finally {
-        if (acquiredVolumeLock) {
-          mergeOmLockDetails(metadataManager.getLock().releaseWriteLock(VOLUME_LOCK, omVolumeArgs.getVolume()));
+        mergeOmLockDetails(metadataManager.getLock().acquireWriteLock(
+            VOLUME_LOCK, omVolumeArgs.getVolume()));
+        boolean acquiredVolumeLock = getOmLockDetails().isLockAcquired();
+        try {
+          OmVolumeArgs currentVolumeArgs = metadataManager.getVolumeTable().get(volumeKey);
+          if (currentVolumeArgs == null) {
+            continue;
+          }
+          OmVolumeArgs.Builder builder = currentVolumeArgs.toBuilder();
+          boolean isQuotaReset = false;
+          if (currentVolumeArgs.getQuotaInBytes() == OLD_QUOTA_DEFAULT) {
+            builder.setQuotaInBytes(QUOTA_RESET);
+            isQuotaReset = true;
+          }
+          if (currentVolumeArgs.getQuotaInNamespace() == OLD_QUOTA_DEFAULT) {
+            builder.setQuotaInNamespace(QUOTA_RESET);
+            isQuotaReset = true;
+          }
+          if (isQuotaReset) {
+            OmVolumeArgs updated = builder.build();
+            metadataManager.getVolumeTable().addCacheEntry(
+                new CacheKey<>(volumeKey), CacheValue.get(transactionLogIndex, updated));
+            volUpdateMap.put(volumeKey, updated);
+          }
+        } finally {
+          if (acquiredVolumeLock) {
+            mergeOmLockDetails(metadataManager.getLock().releaseWriteLock(VOLUME_LOCK, omVolumeArgs.getVolume()));
+          }
         }
       }
     }

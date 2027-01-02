@@ -72,8 +72,11 @@ public class BucketManagerImpl implements BucketManager {
       throws IOException {
     Objects.requireNonNull(volumeName, "volumeName == null");
     Objects.requireNonNull(bucketName, "bucketName == null");
-    metadataManager.getLock().acquireReadLock(BUCKET_LOCK, volumeName,
-        bucketName);
+    boolean pinned = metadataManager.isDirectWriteEnabled()
+        && metadataManager.getStore().hasReadSnapshot();
+    if (!pinned) {
+      metadataManager.getLock().acquireReadLock(BUCKET_LOCK, volumeName, bucketName);
+    }
     try {
       return OzoneManagerUtils.getBucketInfo(metadataManager,
           volumeName, bucketName);
@@ -84,8 +87,9 @@ public class BucketManagerImpl implements BucketManager {
       }
       throw ex;
     } finally {
-      metadataManager.getLock().releaseReadLock(BUCKET_LOCK, volumeName,
-          bucketName);
+      if (!pinned) {
+        metadataManager.getLock().releaseReadLock(BUCKET_LOCK, volumeName, bucketName);
+      }
     }
   }
 

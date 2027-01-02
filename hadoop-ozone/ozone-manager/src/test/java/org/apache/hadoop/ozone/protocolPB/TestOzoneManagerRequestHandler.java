@@ -34,10 +34,12 @@ import org.apache.hadoop.hdds.ComponentVersion;
 import org.apache.hadoop.hdds.client.RatisReplicationConfig;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.protocol.proto.HddsProtos;
+import org.apache.hadoop.hdds.utils.db.DBStore;
 import org.apache.hadoop.ozone.ClientVersion;
 import org.apache.hadoop.ozone.OzoneConfigKeys;
 import org.apache.hadoop.ozone.audit.AuditLogger;
 import org.apache.hadoop.ozone.audit.AuditMessage;
+import org.apache.hadoop.ozone.om.OMMetadataManager;
 import org.apache.hadoop.ozone.om.OMPerformanceMetrics;
 import org.apache.hadoop.ozone.om.OmConfig;
 import org.apache.hadoop.ozone.om.OzoneManager;
@@ -61,11 +63,13 @@ import org.apache.hadoop.ozone.snapshot.SnapshotDiffResponse;
 import org.apache.hadoop.ozone.util.ConcurrentMutableRate;
 import org.apache.hadoop.util.Time;
 import org.apache.ratis.server.protocol.TermIndex;
+import org.apache.ratis.util.UncheckedAutoCloseable;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 /**
@@ -84,6 +88,32 @@ public class TestOzoneManagerRequestHandler {
     Mockito.when(ozoneManager.getConfig()).thenReturn(config);
     Mockito.when(ozoneManager.getConfiguration()).thenReturn(conf);
     return new OzoneManagerRequestHandler(ozoneManager);
+  }
+
+  @Test
+  void testReadSnapshotClosesOnFailure() throws IOException {
+    OzoneManagerRequestHandler handler = getRequestHandler(10);
+    OzoneManager om = handler.getOzoneManager();
+    OMMetadataManager metadata = Mockito.mock(OMMetadataManager.class);
+    DBStore store = Mockito.mock(DBStore.class);
+    UncheckedAutoCloseable snapshot = Mockito.mock(UncheckedAutoCloseable.class);
+    Mockito.when(om.getMetadataManager()).thenReturn(metadata);
+    Mockito.when(metadata.isDirectWriteEnabled()).thenReturn(true);
+    Mockito.when(metadata.getStore()).thenReturn(store);
+    Mockito.when(store.openReadSnapshot()).thenReturn(snapshot);
+    Mockito.when(om.getVolumeInfo("missing"))
+        .thenThrow(new OMException("missing", OMException.ResultCodes.VOLUME_NOT_FOUND));
+
+    OzoneManagerProtocolProtos.OMRequest request = OzoneManagerProtocolProtos.OMRequest.newBuilder()
+        .setClientId("test-client").setCmdType(OzoneManagerProtocolProtos.Type.InfoVolume)
+        .setInfoVolumeRequest(OzoneManagerProtocolProtos.InfoVolumeRequest.newBuilder().setVolumeName("missing"))
+        .build();
+    assertThat(handler.handleReadRequest(request).getStatus())
+        .isEqualTo(OzoneManagerProtocolProtos.Status.VOLUME_NOT_FOUND);
+    InOrder order = Mockito.inOrder(store, om, snapshot);
+    order.verify(store).openReadSnapshot();
+    order.verify(om).getVolumeInfo("missing");
+    order.verify(snapshot).close();
   }
 
   @ParameterizedTest

@@ -39,6 +39,13 @@ import org.apache.hadoop.ozone.security.acl.IAccessAuthorizer.ACLType;
 @ConfigGroup(prefix = "ozone.om")
 public class OmConfig extends ReconfigurableConfig {
 
+  @Config(key = "ozone.om.db.direct.write.enabled",
+      defaultValue = "false",
+      description = "Experimental. Use indexed RocksDB batches for OBS creates and commits and pin RPC reads. " +
+          "Bypass the volume, bucket, key and open-key table caches. Requires a restart.",
+      tags = {ConfigTag.OM, ConfigTag.OZONE})
+  private boolean directWriteEnabled;
+
   /** This config needs to be enabled, when S3G created objects used via FileSystem API. */
   @Config(
       key = "ozone.om.enable.filesystem.paths",
@@ -239,6 +246,10 @@ public class OmConfig extends ReconfigurableConfig {
     return HddsUtils.getHostName(rpcBindHost)
         .map(host -> NetUtils.createSocketAddr(HddsUtils.getHostPortString(host, omRpcAddress.getPort())))
         .orElse(omRpcAddress);
+  }
+
+  public boolean isDirectWriteEnabled() {
+    return directWriteEnabled;
   }
 
   public boolean isFileSystemPathEnabled() {
